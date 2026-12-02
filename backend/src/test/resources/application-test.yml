@@ -32,3 +32,5 @@ banking:
     expiration-ms: 3600000
   dev-auth:
     enabled: true
+  scheduling:
+    enabled: false

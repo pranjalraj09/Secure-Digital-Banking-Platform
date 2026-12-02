@@ -20,10 +20,10 @@ public class OpenApiConfig {
         return new OpenAPI()
                 .info(new Info()
                         .title("FinCore Nexus - Enterprise Digital Banking Platform API")
-                        .description("Milestone 1: Account & Customer Services API Documentation\n\n" +
-                                "Provides high-throughput, ACID-compliant banking services, customer onboarding, " +
-                                "account lifecycle management, balance inquiries with Redis caching, and immutable audit logging.")
-                        .version("1.0.0")
+                        .description("Milestones 1, 2 & 3: Core Banking, Loan Origination & Servicing, and Payment & Settlement API Documentation\n\n" +
+                                "Provides ACID-compliant account services, loan origination with Saga disbursement, EMI scheduling, " +
+                                "collections & NPA classification, IMPS/NEFT/UPI payment Saga, fraud detection, T+0 settlement & reconciliation, and notifications.")
+                        .version("2.0.0")
                         .contact(new Contact()
                                 .name("FinCore Nexus Engineering Team")
                                 .email("engineering@fincore.bank"))

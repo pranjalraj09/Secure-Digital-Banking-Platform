@@ -55,10 +55,50 @@ banking:
     topic:
       transaction-completed: banking.transactions.completed
   jwt:
-    secret: ${JWT_SECRET}
+    secret: ${JWT_SECRET:FinCoreNexusSuperSecureDevSecretKeyForJwtSigningMustBe32BytesOrLonger}
     expiration-ms: 86400000 # 24 hours
   dev-auth:
-    enabled: false
+    enabled: true
+  scheduling:
+    enabled: ${SCHEDULING_ENABLED:true}
+  loan:
+    credit:
+      min-eligible-score: ${LOAN_MIN_ELIGIBLE_SCORE:650}
+      high-score-threshold: ${LOAN_HIGH_SCORE_THRESHOLD:750}
+      base-interest-rate: ${LOAN_BASE_INTEREST_RATE:12.50}
+      min-amount: 1000.00
+      max-amount: 5000000.00
+      min-tenure-months: 3
+      max-tenure-months: 360
+    disbursement:
+      funding-account-number: ${LOAN_FUNDING_ACCOUNT_NUMBER:}
+      require-funding-account: ${LOAN_REQUIRE_FUNDING_ACCOUNT:false}
+    npa:
+      overdue-days-threshold: ${LOAN_NPA_OVERDUE_DAYS:90}
+    scheduler:
+      emi-cron: ${LOAN_EMI_CRON:0 0 1 * * *}
+      npa-cron: ${LOAN_NPA_CRON:0 30 1 * * *}
+  payment:
+    fraud:
+      low-risk-max-score: ${FRAUD_LOW_RISK_MAX:39}
+      medium-risk-max-score: ${FRAUD_MEDIUM_RISK_MAX:74}
+      high-amount-threshold: ${FRAUD_HIGH_AMOUNT:10000.00}
+      very-high-amount-threshold: ${FRAUD_VERY_HIGH_AMOUNT:50000.00}
+      velocity-window-minutes: ${FRAUD_VELOCITY_WINDOW_MINUTES:10}
+      velocity-max-count: ${FRAUD_VELOCITY_MAX_COUNT:3}
+      unusual-hour-start: 0
+      unusual-hour-end: 5
+    neft:
+      batch-cron: ${NEFT_BATCH_CRON:0 */5 * * * *}
+    settlement:
+      cron: ${SETTLEMENT_CRON:0 0 23 * * *}
+  notification:
+    email-enabled: ${NOTIFICATION_EMAIL_ENABLED:true}
+    sms-enabled: ${NOTIFICATION_SMS_ENABLED:true}
+    smtp-enabled: ${NOTIFICATION_SMTP_ENABLED:false}
+    from-email: ${NOTIFICATION_FROM_EMAIL:noreply@fincore.bank}
+    sms-provider-name: ${NOTIFICATION_SMS_PROVIDER:FINCORE-SIM-SMS}
+    max-retries: ${NOTIFICATION_MAX_RETRIES:3}
 
 management:
   endpoints:

@@ -84,6 +84,34 @@ public class GlobalExceptionHandler {
                 .body(ErrorResponse.of(HttpStatus.CONFLICT.value(), "Idempotency Conflict", ex.getMessage(), request.getRequestURI()));
     }
 
+    @ExceptionHandler(InvalidLoanStateException.class)
+    public ResponseEntity<ErrorResponse> handleInvalidLoanState(InvalidLoanStateException ex, HttpServletRequest request) {
+        log.warn("Invalid loan state: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY)
+                .body(ErrorResponse.of(HttpStatus.UNPROCESSABLE_ENTITY.value(), "Invalid Loan State", ex.getMessage(), request.getRequestURI()));
+    }
+
+    @ExceptionHandler(LoanEligibilityException.class)
+    public ResponseEntity<ErrorResponse> handleLoanEligibility(LoanEligibilityException ex, HttpServletRequest request) {
+        log.warn("Loan eligibility error: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY)
+                .body(ErrorResponse.of(HttpStatus.UNPROCESSABLE_ENTITY.value(), "Loan Eligibility Failed", ex.getMessage(), request.getRequestURI()));
+    }
+
+    @ExceptionHandler(SagaExecutionException.class)
+    public ResponseEntity<ErrorResponse> handleSagaExecution(SagaExecutionException ex, HttpServletRequest request) {
+        log.warn("Saga execution failed: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY)
+                .body(ErrorResponse.of(HttpStatus.UNPROCESSABLE_ENTITY.value(), "Saga Execution Failed", ex.getMessage(), request.getRequestURI()));
+    }
+
+    @ExceptionHandler(PaymentProcessingException.class)
+    public ResponseEntity<ErrorResponse> handlePaymentProcessing(PaymentProcessingException ex, HttpServletRequest request) {
+        log.warn("Payment processing error: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY)
+                .body(ErrorResponse.of(HttpStatus.UNPROCESSABLE_ENTITY.value(), "Payment Processing Failed", ex.getMessage(), request.getRequestURI()));
+    }
+
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<ErrorResponse> handleValidationErrors(MethodArgumentNotValidException ex, HttpServletRequest request) {
         Map<String, String> errors = new HashMap<>();
