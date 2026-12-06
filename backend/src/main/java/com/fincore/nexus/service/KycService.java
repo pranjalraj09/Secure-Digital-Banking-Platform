@@ -10,6 +10,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import java.util.List;
 
 import java.util.UUID;
 
@@ -25,6 +26,14 @@ public class KycService {
         this.customerRepository = customerRepository;
         this.auditService = auditService;
     }
+
+    @Transactional(readOnly = true)
+public List<KycResponse> getCustomersByKycStatus(KycStatus status) {
+    return customerRepository.findByKycStatus(status)
+            .stream()
+            .map(KycResponse::fromEntity)
+            .toList();
+}
 
     @Transactional(readOnly = true)
     public KycResponse getKycStatus(UUID customerId) {
