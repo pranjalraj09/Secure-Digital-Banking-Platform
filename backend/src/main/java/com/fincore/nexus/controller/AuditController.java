@@ -26,7 +26,7 @@ public class AuditController {
     }
 
     @GetMapping
-    @PreAuthorize("hasAnyRole('ADMIN', 'AUDITOR')")
+    @PreAuthorize("hasAnyRole('ADMIN', 'AUDITOR','MANAGER')")
     @Operation(summary = "Query Audit Logs", description = "Retrieve immutable audit records with filtering by resource or actor")
     public ResponseEntity<Page<AuditLogResponse>> getAuditLogs(
             @RequestParam(required = false) String resourceType,

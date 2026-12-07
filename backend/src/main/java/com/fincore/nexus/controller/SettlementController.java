@@ -35,7 +35,7 @@ public class SettlementController {
     }
 
     @GetMapping
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR','MANAGER')")
     @Operation(summary = "List Settlements", description = "List T+0 settlement batches")
     public ResponseEntity<Page<SettlementResponse>> listSettlements(
             @RequestParam(defaultValue = "0") int page,
@@ -45,14 +45,14 @@ public class SettlementController {
     }
 
     @GetMapping("/{id}")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR','MANAGER')")
     @Operation(summary = "Get Settlement Details", description = "Retrieve settlement batch with debit and credit entries")
     public ResponseEntity<SettlementResponse> getSettlementById(@PathVariable UUID id) {
         return ResponseEntity.ok(settlementService.getSettlementById(id));
     }
 
     @PostMapping("/process")
-    @PreAuthorize("hasAnyRole('ADMIN', 'TELLER')")
+    @PreAuthorize("hasAnyRole('ADMIN', 'TELLER','MANAGER')")
     @Operation(summary = "Run T+0 Settlement", description = "Execute T+0 same-day settlement for eligible successful payments")
     public ResponseEntity<SettlementResponse> runT0Settlement(
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate settlementDate,
@@ -63,7 +63,7 @@ public class SettlementController {
     }
 
     @PostMapping("/reconcile")
-    @PreAuthorize("hasAnyRole('ADMIN', 'TELLER', 'AUDITOR')")
+    @PreAuthorize("hasAnyRole('ADMIN', 'TELLER', 'AUDITOR','MANAGER')")
     @Operation(summary = "Run Settlement Reconciliation", description = "Compare payment transactions, settlement records, debit and credit entries")
     public ResponseEntity<ReconciliationRecordResponse> reconcile(
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate reconciliationDate,
@@ -74,7 +74,7 @@ public class SettlementController {
     }
 
     @GetMapping("/reconciliation-report")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR','MANAGER')")
     @Operation(summary = "Get Reconciliation Reports", description = "Retrieve paginated reconciliation audit reports")
     public ResponseEntity<Page<ReconciliationRecordResponse>> getReconciliationReport(
             @RequestParam(defaultValue = "0") int page,

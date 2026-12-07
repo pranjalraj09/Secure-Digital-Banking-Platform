@@ -49,7 +49,7 @@ public class PaymentController {
     }
 
     @PostMapping
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN') or @accountSecurityService.isAccountOwner(authentication, #req.senderAccountId())")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'MANAGER') or @accountSecurityService.isAccountOwner(authentication, #req.senderAccountId())")
     @Operation(summary = "Initiate Payment", description = "Execute IMPS, NEFT, or UPI payment through the Payment Saga with fraud check and notifications")
     public ResponseEntity<PaymentResponse> initiatePayment(
             @Valid @RequestBody InitiatePaymentRequest req,
@@ -61,21 +61,21 @@ public class PaymentController {
     }
 
     @GetMapping("/{id}")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR') or @accountSecurityService.isPaymentOwner(authentication, #id)")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR', 'MANAGER') or @accountSecurityService.isPaymentOwner(authentication, #id)")
     @Operation(summary = "Get Payment Details", description = "Retrieve payment details including fraud assessment")
     public ResponseEntity<PaymentResponse> getPaymentById(@PathVariable UUID id) {
         return ResponseEntity.ok(paymentSagaService.getPaymentById(id));
     }
 
     @GetMapping("/{id}/status")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR') or @accountSecurityService.isPaymentOwner(authentication, #id)")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR','MANAGER') or @accountSecurityService.isPaymentOwner(authentication, #id)")
     @Operation(summary = "Get Payment Status", description = "Check payment and Saga execution status")
     public ResponseEntity<PaymentStatusResponse> getPaymentStatus(@PathVariable UUID id) {
         return ResponseEntity.ok(paymentSagaService.getPaymentStatus(id));
     }
 
     @GetMapping("/{id}/fraud-assessment")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR') or @accountSecurityService.isPaymentOwner(authentication, #id)")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR','MANAGER') or @accountSecurityService.isPaymentOwner(authentication, #id)")
     @Operation(summary = "Get Payment Fraud Assessment", description = "Retrieve risk score, risk decision, and reasons for the payment")
     public ResponseEntity<FraudAssessmentResponse> getFraudAssessment(@PathVariable UUID id) {
         return ResponseEntity.ok(fraudDetectionService.getByPaymentId(id));
@@ -110,7 +110,7 @@ public class PaymentController {
     }
 
     @PostMapping("/{id}/review")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN','MANAGER')")
     @Operation(summary = "Review Held Payment", description = "Approve or reject an ON_HOLD payment after fraud review")
     public ResponseEntity<PaymentResponse> reviewHeldPayment(
             @PathVariable UUID id,
@@ -122,7 +122,7 @@ public class PaymentController {
     }
 
     @PostMapping("/neft/process-batch")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN','MANAGER')")
     @Operation(summary = "Process NEFT Batch", description = "Trigger simulated NEFT batch processing for queued PROCESSING payments")
     public ResponseEntity<List<PaymentResponse>> processNeftBatch(Authentication auth, HttpServletRequest request) {
         String actor = auth != null ? auth.getName() : "SYSTEM";

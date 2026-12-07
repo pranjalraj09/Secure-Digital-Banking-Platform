@@ -60,14 +60,14 @@ public class CustomerController {
     }
 
     @GetMapping("/{id}")
-    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN') or @accountSecurityService.isCustomerOwner(authentication, #id)")
+    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN')or hasRole('MANAGER') or @accountSecurityService.isCustomerOwner(authentication, #id)")
     @Operation(summary = "Get Customer by ID", description = "Retrieve a customer profile by unique ID")
     public ResponseEntity<CustomerResponse> getCustomerById(@PathVariable UUID id) {
         return ResponseEntity.ok(customerService.getCustomerById(id));
     }
 
     @GetMapping
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN','MANAGER')")
     @Operation(summary = "List Customers", description = "List registered customers with pagination")
     public ResponseEntity<Page<CustomerResponse>> listCustomers(
             @RequestParam(defaultValue = "0") int page,
@@ -77,7 +77,7 @@ public class CustomerController {
     }
 
     @PutMapping("/{id}")
-    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN') or @accountSecurityService.isCustomerOwner(authentication, #id)")
+    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN') or hasRole('MANAGER') or @accountSecurityService.isCustomerOwner(authentication, #id)")
     @Operation(summary = "Update Customer Profile", description = "Update permitted customer details")
     public ResponseEntity<CustomerResponse> updateCustomer(
             @PathVariable UUID id,
@@ -90,21 +90,21 @@ public class CustomerController {
     }
 
     @GetMapping("/{id}/accounts")
-    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN') or @accountSecurityService.isCustomerOwner(authentication, #id)")
+    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN') or hasRole('MANAGER') or @accountSecurityService.isCustomerOwner(authentication, #id)")
     @Operation(summary = "Get Customer Accounts", description = "List all bank accounts belonging to a customer")
     public ResponseEntity<List<AccountResponse>> getCustomerAccounts(@PathVariable UUID id) {
         return ResponseEntity.ok(customerService.getCustomerAccounts(id));
     }
 
     @GetMapping("/{id}/kyc")
-    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN') or @accountSecurityService.isCustomerOwner(authentication, #id)")
+    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN') or hasRole('MANAGER') or @accountSecurityService.isCustomerOwner(authentication, #id)")
     @Operation(summary = "Get KYC Status", description = "View KYC verification state and risk assessment")
     public ResponseEntity<KycResponse> getKycStatus(@PathVariable UUID id) {
         return ResponseEntity.ok(kycService.getKycStatus(id));
     }
 
     @PatchMapping("/{id}/kyc")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'MANAGER' )")
     @Operation(summary = "Update KYC Status", description = "Review and update KYC status (PENDING, VERIFIED, REJECTED). Restricted to Bank Staff.")
     public ResponseEntity<KycResponse> updateKycStatus(
             @PathVariable UUID id,

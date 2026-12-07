@@ -83,7 +83,7 @@ public class LoanController {
     }
 
     @GetMapping
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR', 'MANAGER')")
     @Operation(summary = "List Loans", description = "List all loan applications with pagination")
     public ResponseEntity<Page<LoanApplicationResponse>> listLoans(
             @RequestParam(defaultValue = "0") int page,
@@ -93,21 +93,21 @@ public class LoanController {
     }
 
     @GetMapping("/{id}")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR') or @accountSecurityService.isLoanOwner(authentication, #id)")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR', 'MANAGER') or @accountSecurityService.isLoanOwner(authentication, #id)")
     @Operation(summary = "Get Loan Details", description = "Retrieve loan application details by ID")
     public ResponseEntity<LoanApplicationResponse> getLoanById(@PathVariable UUID id) {
         return ResponseEntity.ok(loanService.getLoanById(id));
     }
 
     @GetMapping("/customer/{customerId}")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR') or @accountSecurityService.isCustomerOwner(authentication, #customerId)")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR', 'MANAGER' ) or @accountSecurityService.isCustomerOwner(authentication, #customerId)")
     @Operation(summary = "Get Customer Loans", description = "Retrieve all loan applications for a customer")
     public ResponseEntity<List<LoanApplicationResponse>> getLoansByCustomer(@PathVariable UUID customerId) {
         return ResponseEntity.ok(loanService.getLoansByCustomerId(customerId));
     }
 
     @PostMapping("/{id}/assess")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN') or @accountSecurityService.isLoanOwner(authentication, #id)")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN' , 'MANAGER') or @accountSecurityService.isLoanOwner(authentication, #id)")
     @Operation(summary = "Assess Loan Creditworthiness", description = "Generate simulated credit score (300-900) and evaluate eligibility")
     public ResponseEntity<CreditAssessmentResponse> assessLoan(
             @PathVariable UUID id,
@@ -118,7 +118,7 @@ public class LoanController {
     }
 
     @PostMapping("/{id}/approve")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'MANAGER')")
     @Operation(summary = "Approve Loan", description = "Approve an eligible loan application")
     public ResponseEntity<LoanApplicationResponse> approveLoan(
             @PathVariable UUID id,
@@ -130,7 +130,7 @@ public class LoanController {
     }
 
     @PostMapping("/{id}/reject")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'MANAGER')")
     @Operation(summary = "Reject Loan", description = "Reject a loan application with reason")
     public ResponseEntity<LoanApplicationResponse> rejectLoan(
             @PathVariable UUID id,
@@ -142,7 +142,7 @@ public class LoanController {
     }
 
     @PostMapping("/{id}/disburse")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN' , 'MANAGER')")
     @Operation(summary = "Disburse Approved Loan (Saga)", description = "Execute idempotent Saga disbursement workflow with automatic compensation on failure")
     public ResponseEntity<LoanDisbursementResponse> disburseLoan(
             @PathVariable UUID id,
@@ -155,7 +155,7 @@ public class LoanController {
     }
 
     @GetMapping("/{id}/emi-schedule")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR') or @accountSecurityService.isLoanOwner(authentication, #id)")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR' , 'MANAGER') or @accountSecurityService.isLoanOwner(authentication, #id)")
     @Operation(summary = "Get Loan EMI Repayment Schedule", description = "Retrieve persisted monthly EMI schedule with principal, interest, and remaining balance")
     public ResponseEntity<LoanRepaymentScheduleResponse> getEmiSchedule(@PathVariable UUID id) {
         return ResponseEntity.ok(emiCalculationService.getScheduleByLoanId(id));
@@ -172,7 +172,7 @@ public class LoanController {
     }
 
     @PostMapping("/emi/process-due")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN' , 'MANAGER')")
     @Operation(summary = "Process Due EMIs", description = "Trigger automatic EMI debit for installments due on or before the specified date")
     public ResponseEntity<EmiBatchResultResponse> processDueEmis(
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate processDate,
@@ -183,21 +183,21 @@ public class LoanController {
     }
 
     @GetMapping("/overdue")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR' , 'MANAGER')")
     @Operation(summary = "List Overdue Collections", description = "List overdue loan installments and collection records")
     public ResponseEntity<List<LoanCollectionResponse>> getOverdueLoans() {
         return ResponseEntity.ok(emiCollectionService.listOverdueCollections());
     }
 
     @GetMapping("/overdue/customer/{customerId}")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR') or @accountSecurityService.isCustomerOwner(authentication, #customerId)")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR', 'MANAGER') or @accountSecurityService.isCustomerOwner(authentication, #customerId)")
     @Operation(summary = "Get Customer Overdue Loans", description = "View overdue loan installments and collection tracking for a customer")
     public ResponseEntity<List<LoanCollectionResponse>> getOverdueByCustomer(@PathVariable UUID customerId) {
         return ResponseEntity.ok(emiCollectionService.listOverdueByCustomer(customerId));
     }
 
     @PatchMapping("/collections/{collectionId}")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN' , 'MANAGER')")
     @Operation(summary = "Update Collection Status", description = "Record collection follow-up status and remarks")
     public ResponseEntity<LoanCollectionResponse> updateCollectionStatus(
             @PathVariable UUID collectionId,
@@ -209,14 +209,14 @@ public class LoanController {
     }
 
     @GetMapping("/npa")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'AUDITOR' , 'MANAGER')")
     @Operation(summary = "List NPA Loans", description = "Retrieve all loans classified as Non-Performing Assets (>90 days overdue)")
     public ResponseEntity<List<NpaRecordResponse>> getNpaLoans() {
         return ResponseEntity.ok(npaClassificationService.getAllNpaLoans());
     }
 
     @PostMapping("/npa/classify")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN' ,'MANAGER')")
     @Operation(summary = "Run NPA Classification", description = "Evaluate disbursed loans overdue >90 days and classify eligible loans as NPA")
     public ResponseEntity<List<NpaRecordResponse>> runNpaClassification(
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate referenceDate,

@@ -69,21 +69,21 @@ public class AccountController {
     }
 
     @GetMapping("/{id}")
-    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN') or @accountSecurityService.isAccountOwner(authentication, #id)")
+    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN') or hasRole('MANAGER') or @accountSecurityService.isAccountOwner(authentication, #id)")
     @Operation(summary = "Get Account by ID", description = "Retrieve account details by unique ID")
     public ResponseEntity<AccountResponse> getAccountById(@PathVariable UUID id) {
         return ResponseEntity.ok(accountService.getAccountById(id));
     }
 
     @GetMapping("/number/{accountNumber}")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'MANAGER')")
     @Operation(summary = "Get Account by Number", description = "Retrieve account details by account number")
     public ResponseEntity<AccountResponse> getAccountByNumber(@PathVariable String accountNumber) {
         return ResponseEntity.ok(accountService.getAccountByNumber(accountNumber));
     }
 
     @GetMapping
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN')")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'MANAGER')")
     @Operation(summary = "List Accounts", description = "List all accounts with pagination")
     public ResponseEntity<Page<AccountResponse>> listAccounts(
             @RequestParam(defaultValue = "0") int page,
@@ -93,7 +93,7 @@ public class AccountController {
     }
 
     @GetMapping("/{id}/balance")
-    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN') or @accountSecurityService.isAccountOwner(authentication, #id)")
+    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN') or hasRole('MANAGER') or @accountSecurityService.isAccountOwner(authentication, #id)")
     @Operation(summary = "Get Account Balance", description = "Retrieve real-time account balance with Redis cache optimization")
     public ResponseEntity<AccountBalanceResponse> getAccountBalance(@PathVariable UUID id) {
         return ResponseEntity.ok(accountService.getAccountBalance(id));
@@ -168,7 +168,7 @@ public class AccountController {
     }
 
     @GetMapping("/{id}/transactions")
-    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN') or @accountSecurityService.isAccountOwner(authentication, #id)")
+    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN') or hasRole('MANAGER') or @accountSecurityService.isAccountOwner(authentication, #id)")
     @Operation(summary = "List Account Transactions", description = "List historical transactions for an account with pagination")
     public ResponseEntity<Page<TransactionResponse>> getTransactions(
             @PathVariable UUID id,
@@ -179,7 +179,7 @@ public class AccountController {
     }
 
     @GetMapping("/{id}/statement")
-    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN') or @accountSecurityService.isAccountOwner(authentication, #id)")
+    @PreAuthorize("hasRole('TELLER') or hasRole('ADMIN') or hasRole('MANAGER') or @accountSecurityService.isAccountOwner(authentication, #id)")
     @Operation(summary = "Generate Account Statement", description = "Generate official bank statement between specified date boundaries")
     public ResponseEntity<AccountStatementResponse> getStatement(
             @PathVariable UUID id,

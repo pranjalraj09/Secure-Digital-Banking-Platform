@@ -215,7 +215,7 @@ public class AccountSecurityService {
     private boolean hasStaffRole(Authentication authentication) {
         for (GrantedAuthority authority : authentication.getAuthorities()) {
             String role = authority.getAuthority();
-            if ("ROLE_ADMIN".equals(role) || "ROLE_TELLER".equals(role) || "ROLE_AUDITOR".equals(role)) {
+            if ("ROLE_ADMIN".equals(role) || "ROLE_TELLER".equals(role) || "ROLE_AUDITOR".equals(role) || "ROLE_MANAGER".equals(role)) {
                 return true;
             }
         }

@@ -57,7 +57,7 @@ public class NotificationController {
     }
 
     @PostMapping("/{id}/retry")
-    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN') or @accountSecurityService.isNotificationOwner(authentication, #id)")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN','MANAGER') or @accountSecurityService.isNotificationOwner(authentication, #id)")
     @Operation(summary = "Retry Failed Notification", description = "Retry dispatching a failed email or SMS notification")
     public ResponseEntity<NotificationResponse> retryNotification(@PathVariable UUID id) {
         return ResponseEntity.ok(notificationService.retryNotification(id));

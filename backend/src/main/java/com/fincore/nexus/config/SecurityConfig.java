@@ -45,11 +45,11 @@ public class SecurityConfig {
                         ).permitAll()
 
                         // Role-specific endpoint rules
-                        .requestMatchers("/api/audit-logs/**").hasAnyRole("ADMIN", "AUDITOR")
-                        .requestMatchers(HttpMethod.PATCH, "/api/customers/*/kyc").hasAnyRole("TELLER", "ADMIN")
-                        .requestMatchers(HttpMethod.POST, "/api/customers").hasAnyRole("TELLER", "ADMIN", "CUSTOMER")
-                        .requestMatchers(HttpMethod.POST, "/api/accounts").hasAnyRole("TELLER", "ADMIN")
-                        .requestMatchers(HttpMethod.PATCH, "/api/accounts/*/status").hasAnyRole("TELLER", "ADMIN")
+                        .requestMatchers("/api/audit-logs/**").hasAnyRole("ADMIN", "AUDITOR", "MANAGER")
+                        .requestMatchers(HttpMethod.PATCH, "/api/customers/*/kyc").hasAnyRole("TELLER", "ADMIN","MANAGER")
+                        .requestMatchers(HttpMethod.POST, "/api/customers").hasAnyRole("TELLER", "ADMIN", "CUSTOMER", "MANAGER")
+                        .requestMatchers(HttpMethod.POST, "/api/accounts").hasAnyRole("TELLER", "ADMIN","MANAGER")
+                        .requestMatchers(HttpMethod.PATCH, "/api/accounts/*/status").hasAnyRole("TELLER", "ADMIN","MANAGER")
 
                         // All other API requests require authentication
                         .requestMatchers("/api/**").authenticated()
