@@ -7,6 +7,7 @@ import com.fincore.nexus.entity.KycStatus;
 import com.fincore.nexus.entity.RiskLevel;
 import com.fincore.nexus.exception.ResourceNotFoundException;
 import com.fincore.nexus.repository.CustomerRepository;
+import com.fincore.nexus.repository.KycSubmissionRepository;
 import com.fincore.nexus.service.AuditService;
 import com.fincore.nexus.service.KycService;
 import org.junit.jupiter.api.BeforeEach;
@@ -36,11 +37,14 @@ class KycServiceTest {
     @Mock
     private AuditService auditService;
 
+    @Mock
+    private KycSubmissionRepository submissionRepository;
+
     private KycService kycService;
 
     @BeforeEach
     void setUp() {
-        kycService = new KycService(customerRepository, auditService);
+        kycService = new KycService(customerRepository, submissionRepository, auditService);
     }
 
     @Test
@@ -51,7 +55,7 @@ class KycServiceTest {
                 null, null, null, null, null, null);
         customer.setKycStatus(KycStatus.PENDING);
 
-        when(customerRepository.findById(customerId)).thenReturn(Optional.of(customer));
+        when(customerRepository.findByIdWithLock(customerId)).thenReturn(Optional.of(customer));
         when(customerRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
 
         KycUpdateRequest req = new KycUpdateRequest(KycStatus.VERIFIED, "Aadhar and PAN verified", RiskLevel.LOW);
@@ -69,7 +73,7 @@ class KycServiceTest {
     @DisplayName("Should throw ResourceNotFoundException when customer not found during KYC update")
     void testUpdateKycCustomerNotFound() {
         UUID customerId = UUID.randomUUID();
-        when(customerRepository.findById(customerId)).thenReturn(Optional.empty());
+        when(customerRepository.findByIdWithLock(customerId)).thenReturn(Optional.empty());
 
         KycUpdateRequest req = new KycUpdateRequest(KycStatus.VERIFIED, "Verified", RiskLevel.LOW);
 

@@ -13,16 +13,24 @@ public record KycResponse(
         KycStatus kycStatus,
         String kycNotes,
         RiskLevel riskLevel,
-        Instant updatedAt
+        Instant updatedAt,
+        UUID submissionId,
+        Instant submittedAt
 ) {
     public static KycResponse fromEntity(Customer customer) {
+        return fromEntity(customer, null, null);
+    }
+
+    public static KycResponse fromEntity(Customer customer, UUID submissionId, Instant submittedAt) {
         return new KycResponse(
                 customer.getId(),
                 customer.getFullName(),
                 customer.getKycStatus(),
                 customer.getKycNotes(),
                 customer.getRiskLevel(),
-                customer.getUpdatedAt()
+                customer.getUpdatedAt(),
+                submissionId,
+                submittedAt
         );
     }
 }

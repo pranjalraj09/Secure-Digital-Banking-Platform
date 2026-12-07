@@ -15,6 +15,7 @@ import com.fincore.nexus.entity.LoanStatus;
 import com.fincore.nexus.exception.AccountClosedException;
 import com.fincore.nexus.exception.AccountFrozenException;
 import com.fincore.nexus.exception.InsufficientFundsException;
+import com.fincore.nexus.exception.InvalidLoanStateException;
 import com.fincore.nexus.exception.ResourceNotFoundException;
 import com.fincore.nexus.repository.LoanApplicationRepository;
 import com.fincore.nexus.repository.LoanCollectionRepository;
@@ -76,7 +77,7 @@ public class EmiCollectionService {
 
         for (LoanInstallment installment : dueInstallments) {
             CollectionOutcome outcome = installmentTransaction.execute(status ->
-                    processSingleInstallment(installment.getLoanApplication().getId(), installment.getId(), effectiveDate, actor, ip));
+                    processScheduledInstallment(installment.getLoanApplication().getId(), installment.getId(), effectiveDate, actor, ip));
             switch (outcome) {
                 case PAID -> paidCount++;
                 case OVERDUE -> overdueCount++;
@@ -87,13 +88,46 @@ public class EmiCollectionService {
         return new EmiBatchResultResponse(effectiveDate, dueInstallments.size(), paidCount, overdueCount, skippedCount);
     }
 
-    private CollectionOutcome processSingleInstallment(UUID loanId, UUID installmentId, LocalDate effectiveDate, String actor, String ip) {
+    @Transactional
+    public LoanInstallmentResponse payDueInstallment(UUID loanId, UUID installmentId, String actor, String ip) {
+        LoanApplication loan = lockLoan(loanId);
+        LoanInstallment installment = installmentRepository.findByIdAndLoanApplicationId(installmentId, loanId)
+                .orElseThrow(() -> new ResourceNotFoundException("Installment not found for this loan"));
+
+        if (installment.getStatus() == InstallmentStatus.PAID) {
+            return LoanInstallmentResponse.fromEntity(installment);
+        }
+        LocalDate today = LocalDate.now();
+        if (loan.getStatus() != LoanStatus.DISBURSED || installment.getDueDate().isAfter(today)) {
+            throw new InvalidLoanStateException("Only a due installment on an active loan can be paid");
+        }
+        LoanInstallment nextUnpaid = installmentRepository.findFirstByLoanApplicationIdAndStatusNotOrderByInstallmentNumberAsc(
+                        loanId, InstallmentStatus.PAID)
+                .orElseThrow(() -> new InvalidLoanStateException("This loan has no unpaid installments"));
+        if (!nextUnpaid.getId().equals(installmentId)) {
+            throw new InvalidLoanStateException("Pay the earliest unpaid installment first");
+        }
+
+        collectInstallment(loan, installment, today, actor, ip, false);
+        return LoanInstallmentResponse.fromEntity(installment);
+    }
+
+    private LoanApplication lockLoan(UUID loanId) {
         // Serialize collection on the loan before reading the current installment state.
-        LoanApplication loan = loanApplicationRepository.findByIdWithLock(loanId)
+        return loanApplicationRepository.findByIdWithLock(loanId)
                 .orElseThrow(() -> new ResourceNotFoundException("Loan not found"));
+    }
+
+    private CollectionOutcome processScheduledInstallment(UUID loanId, UUID installmentId, LocalDate effectiveDate, String actor, String ip) {
+        LoanApplication loan = lockLoan(loanId);
         LoanInstallment installment = installmentRepository.findById(installmentId)
                 .orElseThrow(() -> new ResourceNotFoundException("Installment not found with ID: " + installmentId));
+        return collectInstallment(loan, installment, effectiveDate, actor, ip, true);
+    }
 
+    private CollectionOutcome collectInstallment(LoanApplication loan, LoanInstallment installment,
+                                                  LocalDate effectiveDate, String actor, String ip, boolean automatic) {
+        UUID installmentId = installment.getId();
         String debitRef = "EMI-" + installmentId;
         if (loan.getStatus() != LoanStatus.DISBURSED
                 || installment.getStatus() == InstallmentStatus.PAID
@@ -104,12 +138,14 @@ public class EmiCollectionService {
 
         BigDecimal emiAmount = installment.getEmiAmount().setScale(2, RoundingMode.HALF_UP);
         UUID accountId = loan.getDisbursementAccount().getId();
+        String description = automatic ? "Auto EMI debit" : "Customer EMI payment";
+        String auditAction = automatic ? "EMI_AUTO_DEBIT" : "EMI_CUSTOMER_PAYMENT";
 
         try {
             TransactionResponse txn = transactionService.withdraw(
                     accountId,
                     new WithdrawRequest(emiAmount,
-                            "Auto EMI debit #" + installment.getInstallmentNumber() + " for loan " + loan.getApplicationNumber(),
+                            description + " #" + installment.getInstallmentNumber() + " for loan " + loan.getApplicationNumber(),
                             debitRef),
                     // The loan lock and paid state prevent repeat debits without a separate idempotency commit.
                     null,
@@ -141,11 +177,11 @@ public class EmiCollectionService {
             loanCollectionRepository.findByLoanInstallmentId(installmentId).ifPresent(collection -> {
                 collection.setStatus(CollectionStatus.RESOLVED);
                 collection.setResolvedAt(Instant.now());
-                collection.setRemarks("Resolved via automatic EMI collection");
+                collection.setRemarks("Resolved via EMI collection");
                 loanCollectionRepository.save(collection);
             });
 
-            auditService.logAction(actor, "EMI_AUTO_DEBIT", "LOAN", loan.getId().toString(), "SUCCESS", ip,
+            auditService.logAction(actor, auditAction, "LOAN", loan.getId().toString(), "SUCCESS", ip,
                     String.format("Collected EMI #%d amount %s; remaining loan balance %s",
                             installment.getInstallmentNumber(), emiAmount, loan.getOutstandingBalance()));
             return CollectionOutcome.PAID;
@@ -175,13 +211,13 @@ public class EmiCollectionService {
                 collection.setStatus(CollectionStatus.OPEN);
             }
             collection.setLastAttemptAt(Instant.now());
-            collection.setRemarks("EMI auto-debit failed: " + ex.getMessage());
+            collection.setRemarks(description + " failed: " + ex.getMessage());
             loanCollectionRepository.save(collection);
 
-            auditService.logAction(actor, "EMI_AUTO_DEBIT_FAILED", "LOAN", loan.getId().toString(), "FAILURE", ip,
+            auditService.logAction(actor, auditAction + "_FAILED", "LOAN", loan.getId().toString(), "FAILURE", ip,
                     String.format("EMI #%d failed (%s); overdueDays=%d", installment.getInstallmentNumber(), ex.getMessage(), overdueDays));
 
-            log.warn("Auto EMI debit failed for loan {} installment #{}: {}", loan.getApplicationNumber(),
+            log.warn("{} failed for loan {} installment #{}: {}", description, loan.getApplicationNumber(),
                     installment.getInstallmentNumber(), ex.getMessage());
             return CollectionOutcome.OVERDUE;
         }

@@ -73,22 +73,25 @@ class ApiError extends Error {
  constructor(message,status){super(message);this.status=status}
 }
 
-async function api(path,method='GET',body,idempotencyKey){
+async function api(path,method='GET',body,idempotencyKey,responseAs){
  const headers={Accept:'application/json'};
- if(body!==undefined)headers['Content-Type']='application/json';
+ const multipart=body instanceof FormData;
+ if(body!==undefined&&!multipart)headers['Content-Type']='application/json';
+ if(responseAs==='blob')headers.Accept='application/octet-stream';
  if(TOKEN)headers.Authorization='Bearer '+TOKEN;
  if(idempotencyKey)headers['Idempotency-Key']=idempotencyKey;
 
  let res;
  try{
-  res=await fetch(path,{method,headers,body:body===undefined?undefined:JSON.stringify(body)});
+  res=await fetch(path,{method,headers,body:multipart||body===undefined?body:JSON.stringify(body)});
  }catch{
   throw new ApiError('Cannot reach the banking API. Check that Spring Boot is running.',0);
  }
 
+ if(res.status===204)return null;
+ if(res.ok&&responseAs==='blob')return res.blob();
  const data=await res.json().catch(()=>null);
  if(res.ok&&data!==null)return data;
- if(res.status===204)return null;
  const detail=data?.details?Object.values(data.details).join(', '):'';
  let message=data?.message||data?.error||({
   401:'Sign-in failed or expired.',
@@ -114,6 +117,7 @@ async function listAll(path){
 
 function toCustomer(r){
  return {id:r.id,customerId:r.id,name:r.fullName,email:r.email,phone:r.phoneNumber||'',
+  firstName:r.firstName,lastName:r.lastName,addressLine1:r.addressLine1||'',city:r.city||'',
   address:[r.addressLine1,r.addressLine2,r.city].filter(Boolean).join(', '),
   role:'customer',status:r.kycStatus?.toLowerCase()||'pending',joined:r.createdAt};
 }
@@ -155,7 +159,7 @@ async function loadBanking(u){
 
 const pendingMoney=new Map();
 
-async function submitMoney(u,path,body){
+async function submitMoney(u,path,body,sendReference=true){
  const session=TOKEN;
  const operation=JSON.stringify([u.id,path,body]);
  const digest=crypto.subtle&&await crypto.subtle.digest('SHA-256',new TextEncoder().encode(operation));
@@ -173,7 +177,7 @@ async function submitMoney(u,path,body){
   if(storageKey){try{sessionStorage.removeItem(storageKey)}catch{}}
  };
  try{
-  const result=await api(path,'POST',{...body,referenceId:key},key);
+  const result=await api(path,'POST',sendReference?{...body,referenceId:key}:body,key);
   clear();
   return result;
  }catch(error){
@@ -230,6 +234,25 @@ function makeBackendSvc({db,commit,toast}){
    }catch(error){TOKEN=null;throw error}
   },
   refresh,
+  async updateProfile(u,fields){
+   const session=TOKEN;
+   const updated=toCustomer(await api('/api/customers/'+u.customerId,'PUT',fields));
+   if(TOKEN!==session)return;
+   db.users=db.users.map(customer=>customer.id===updated.id?updated:customer);
+   commit();
+  },
+  async createCustomer(fields){
+   const session=TOKEN;
+   const customer=toCustomer(await api('/api/customers','POST',fields));
+   if(TOKEN===session){db.users=[...db.users,customer];commit()}
+   return customer;
+  },
+  async createAccount(fields){
+   const session=TOKEN;
+   const account=toAcct(await api('/api/accounts','POST',fields));
+   if(TOKEN===session){db.accounts=[account,...db.accounts];commit()}
+   return account;
+  },
   deposit:(u,id,amount,note)=>money(u,id,amount,note,'deposit'),
   withdraw:(u,id,amount,note)=>money(u,id,amount,note,'withdraw'),
   async transfer(u,id,number,amount,note){
@@ -357,7 +380,7 @@ const CUST=[['dashboard','Dashboard','home'],['accounts','My Accounts','wallet']
 const ADM=[['a-overview','Overview','grid'],['a-customers','Customers','users'],['a-accounts','Accounts','wallet'],['a-txns','Transactions','list'],['a-payments','Payment Operations','swap'],['a-loans','Loan Applications','file'],['a-kyc','KYC Verification','file'],['a-audit','Audit Logs','act']];
 function Shell({dark,setDark,onLogout}){
  const {user,page,go,svc,toast}=useApp();const [open,setOpen]=useState(false);const [refreshing,setRefreshing]=useState(false);
- const nav=(user.role==='admin'?ADM:CUST).filter(([key])=>!USE_BACKEND||!['payments','loans','a-payments','a-loans'].includes(key));
+ const nav=user.role==='admin'?ADM:CUST;
  const refresh=async()=>{setRefreshing(true);try{await svc.refresh(user)}catch(e){toast(e.message,'err')}finally{setRefreshing(false)}};
  const Page={dashboard:Dashboard,accounts:Accounts,money:Money,transfer:Transfer,payments:CustomerPayments,history:History,statements:Statements,loans:Loans,kyc:KYC,profile:Profile,'a-overview':AOverview,'a-customers':ACustomers,'a-accounts':AAccounts,'a-txns':ATxns,'a-payments':AdminPayments,'a-loans':ALoans,'a-kyc':AKYC,'a-audit':AAudit}[page]||Dashboard;
  return <div className="flex min-h-[calc(100vh-30px)]">
@@ -776,10 +799,10 @@ toast('PDF statement downloaded successfully!');
   );
 }
 
-/* ---------- Milestone 2: frontend-only loan and KYC experience ---------- */
+/* ---------- Loans: offline and connected modes ---------- */
 function emiFor(principal,annualRate,months){const r=annualRate/1200;if(!principal||!months)return 0;if(!r)return principal/months;const x=Math.pow(1+r,months);return principal*r*x/(x-1)}
 function CreditScore(){const {user}=useApp();const seedScore=String(user.id).split('').reduce((a,c)=>a+c.charCodeAt(0),0);const score=690+(seedScore%81);const band=score>=750?'Excellent':score>=700?'Good':'Fair';return <Card><div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="font-semibold">Credit score</h2><p className="text-xs text-slate-500">Illustrative demo score — not obtained from a credit bureau</p></div><Badge s="demo"/></div><div className="mt-4 flex items-center gap-5"><div className="grid h-24 w-24 place-items-center rounded-full border-8 border-blue-200 text-center dark:border-blue-900"><div><div className="text-2xl font-bold">{score}</div><div className="text-[10px] text-slate-500">/ 900</div></div></div><div><div className="text-lg font-semibold">{band}</div><p className="mt-2 text-xs text-slate-500">This sample score is for interface demonstration only. It is not a lending decision.</p></div></div><div className="mt-4 grid gap-2 sm:grid-cols-3">{[['Payment history','Good'],['Credit utilisation','Moderate'],['Credit age','Building']].map(([a,b])=><div className="rounded-lg bg-slate-50 p-3 text-sm dark:bg-navy-950"><div className="text-xs text-slate-500">{a}</div><b>{b}</b></div>)}</div></Card>}
-function Loans(){
+function DemoLoans(){
  const {db,user,svc,toast}=useApp();const mine=db.loans.filter(x=>x.userId===user.id);const [form,setForm]=useState({type:'Personal',amount:'300000',tenure:'36',income:'50000',purpose:''});const [busy,setBusy]=useState(false);const [show,setShow]=useState(false);const [expanded,setExpanded]=useState({});
  const amount=Number(form.amount)||0,months=Number(form.tenure)||0,income=Number(form.income)||0;const rate=({Personal:12.5,Education:8.5,Home:8.25,Business:10.5})[form.type];const emi=emiFor(amount,rate,months);const ratio=income?emi/income:1;const eligible=amount>=10000&&amount<=5000000&&months>=6&&months<=360&&income>=15000&&ratio<=.5;
  const submit=async e=>{e.preventDefault();if(!form.purpose.trim()){toast('Please enter the loan purpose.','err');return}if(!eligible){toast('The entered details do not meet the demo eligibility guidelines.','err');return}setBusy(true);try{await svc.applyLoan(user,form);toast('Loan application submitted successfully.');setShow(false);setForm({...form,purpose:''})}catch(x){toast(x.message,'err')}setBusy(false)};
@@ -789,26 +812,406 @@ function Loans(){
  <div className="mt-4 grid gap-4 lg:grid-cols-5"><Card className="lg:col-span-3"><div className="flex items-center justify-between gap-3"><div><h2 className="font-semibold">Loan EMI calculator</h2><p className="text-xs text-slate-500">Indicative estimates for demonstration only</p></div><span className="rounded-full bg-blue-50 px-3 py-1 text-xs text-blue-700 dark:bg-blue-900/30 dark:text-blue-300">{rate}% p.a.</span></div><div className="mt-4 grid gap-3 sm:grid-cols-2"><Field label="Loan type"><select className={inp} value={form.type} onChange={e=>setForm({...form,type:e.target.value})}>{['Personal','Home','Education','Business'].map(x=><option key={x}>{x}</option>)}</select></Field><Field label="Loan amount (₹)"><input className={inp} type="number" min="10000" max="5000000" value={form.amount} onChange={e=>setForm({...form,amount:e.target.value})}/></Field><Field label="Tenure (months)"><input className={inp} type="number" min="6" max="360" value={form.tenure} onChange={e=>setForm({...form,tenure:e.target.value})}/></Field><Field label="Monthly income (₹)"><input className={inp} type="number" min="0" value={form.income} onChange={e=>setForm({...form,income:e.target.value})}/></Field></div><div className="mt-4 rounded-xl bg-navy-900 p-5 text-white"><div className="text-sm text-blue-200">Estimated monthly EMI</div><div className="mt-1 text-3xl font-bold">{fmt(emi)}</div><div className="mt-3 grid grid-cols-2 gap-3 text-sm"><div><div className="text-blue-200">Total interest</div><b>{fmt(Math.max(0,emi*months-amount))}</b></div><div><div className="text-blue-200">Total repayment</div><b>{fmt(emi*months)}</b></div></div></div><p className="mt-3 text-xs text-slate-500">Demo eligibility indicator: {eligible?<span className="font-semibold text-emerald-600">Likely eligible based on entered details</span>:<span className="font-semibold text-amber-600">Review amount, tenure, income and EMI-to-income ratio</span>}. Final eligibility is determined by the bank.</p><Btn className="mt-4" onClick={()=>setShow(true)}>Apply for this loan</Btn></Card><Card className="lg:col-span-2"><h2 className="font-semibold">Loan process</h2><div className="mt-4 space-y-4">{[['01','Submit application','Choose a loan and provide basic details.'],['02','Credit assessment','Your application is reviewed by the bank.'],['03','Approval and disbursement','Track approval and disbursement status.'],['04','EMI repayment','View the reducing-balance schedule and demo payments.']].map(([n,t,d])=><div className="flex gap-3" key={n}><span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-blue-100 text-sm font-bold text-navy-700 dark:bg-navy-700 dark:text-blue-200">{n}</span><div><b className="text-sm">{t}</b><p className="text-xs text-slate-500">{d}</p></div></div>)}</div></Card></div>
  <Card className="mt-4"><h2 className="mb-3 font-semibold">My loan applications & repayment management</h2><Table cols={['Reference','Loan type','Amount','Tenure','Estimated EMI','Applied on','Application','Disbursement']} rows={mine.map(x=>[x.id,x.type,fmt(x.amount),x.tenure+' months',fmt(emiFor(x.amount,x.rate,x.tenure)),dt(x.createdAt),<Badge s={x.status}/>,<Badge s={x.disbursementStatus||'not_disbursed'}/>])}/>{mine.map(x=>{const schedule=x.disbursementStatus==='disbursed'?buildEmiSchedule(x):[];const paid=x.paidInstallments||[];const next=schedule.find(z=>!paid.includes(z.number));return <div key={x.id} className="mt-4 rounded-xl border border-slate-200 p-4 dark:border-slate-700"><div className="flex flex-wrap items-center justify-between gap-2"><div><b>{x.id} · {x.type} loan</b><p className="text-xs text-slate-500">{x.status==='rejected'?'Reason: '+(x.reviewNote||'No reason provided'):x.disbursementStatus==='disbursed'?'Disbursed '+dt(x.disbursedAt):x.status==='approved'?'Approved — awaiting disbursement':'Application '+x.status}</p></div>{x.disbursementStatus==='disbursed'&&<Btn v="out" className="!py-1.5" onClick={()=>setExpanded(v=>({...v,[x.id]:!v[x.id]}))}>{expanded[x.id]?'Hide':'View'} EMI schedule</Btn>}</div>{x.status==='approved'&&x.disbursementStatus!=='disbursed'&&<p className="mt-2 text-sm text-amber-600">Your loan is approved and waiting for the bank's disbursement action.</p>}{x.disbursementStatus==='disbursed'&&<><div className="mt-3 grid gap-2 sm:grid-cols-4"><div><div className="text-xs text-slate-500">Monthly EMI</div><b>{fmt(emiFor(x.amount,x.rate,x.tenure))}</b></div><div><div className="text-xs text-slate-500">Paid instalments</div><b>{paid.length} / {x.tenure}</b></div><div><div className="text-xs text-slate-500">Outstanding principal</div><b>{fmt(x.outstandingPrincipal??x.amount)}</b></div><div><div className="text-xs text-slate-500">Next due date</div><b>{next?new Date(next.dueDate).toLocaleDateString('en-IN'):'Completed'}</b></div></div><div className="mt-3 flex flex-wrap gap-2"><Btn disabled={!next} onClick={()=>pay(x)}>Pay next EMI · {next?fmt(next.emi):'Completed'}</Btn><span className="self-center text-xs text-slate-500">Demo payment only — no bank account is charged.</span></div>{expanded[x.id]&&<div className="mt-4"><h3 className="mb-2 font-semibold">Full EMI repayment schedule</h3><Table cols={['#','Due date','Opening balance','Principal','Interest','EMI','Closing balance','Status']} rows={schedule.map(z=>[z.number,new Date(z.dueDate).toLocaleDateString('en-IN'),fmt(z.openingBalance),fmt(z.principal),fmt(z.interest),fmt(z.emi),fmt(z.closingBalance),<Badge s={paid.includes(z.number)?'completed':'pending'}/>])}/></div>}{(x.payments||[]).length>0&&<div className="mt-3 text-xs text-slate-500">Payment history: {(x.payments||[]).map(v=>`${v.reference} · EMI ${v.number} · ${dt(v.paidAt)}`).join(' | ')}</div>}</>}</div>})}</Card>
  {show&&<Modal title="Submit loan application" onClose={()=>setShow(false)}><form className="space-y-3" onSubmit={submit}><p className="text-sm text-slate-500">{form.type} loan · {fmt(amount)} · {months} months</p><Field label="Loan purpose"><textarea required rows="3" className={inp} value={form.purpose} onChange={e=>setForm({...form,purpose:e.target.value})} placeholder="Briefly explain why you need this loan"/></Field><div className="flex justify-end gap-2"><Btn type="button" v="out" onClick={()=>setShow(false)}>Cancel</Btn><Btn busy={busy}>Submit application</Btn></div></form></Modal>}</>}
-function ALoans(){const {db,user,svc,toast}=useApp();const [note,setNote]=useState({});const rows=db.loans.map(x=>[x.customerName,x.id,x.type,fmt(x.amount),fmt(x.income),x.tenure+' months',dt(x.createdAt),<Badge s={x.status}/>,x.status==='pending'?<div className="flex gap-1"><Btn className="!px-2 !py-1 !text-xs" onClick={async()=>{await svc.reviewLoan(user,x.id,'approved',note[x.id]);toast('Loan approved (demo).')}}>Approve</Btn><Btn v="dng" className="!px-2 !py-1 !text-xs" onClick={async()=>{await svc.reviewLoan(user,x.id,'rejected',note[x.id]);toast('Loan rejected (demo).')}}>Reject</Btn></div>:x.status==='approved'&&x.disbursementStatus!=='disbursed'?<Btn className="!px-2 !py-1 !text-xs" onClick={async()=>{await svc.disburseLoan(user,x.id);toast('Loan marked as disbursed (demo).')}}>Mark disbursed</Btn>:x.reviewNote||x.disbursementStatus||'—']);return <><Title t="Loan Applications" sub={`${db.loans.length} application(s) · approval and disbursement simulation`}/><Card><Table cols={['Applicant','Reference','Type','Amount','Monthly income','Tenure','Applied','Status','Action / note']} rows={rows}/>{db.loans.filter(x=>x.status==='pending').map(x=><div className="mt-3" key={x.id}><Field label={'Review note — '+x.customerName}><input className={inp} placeholder="Optional note" value={note[x.id]||''} onChange={e=>setNote({...note,[x.id]:e.target.value})}/></Field></div>)}</Card></>}
+function DemoLoanOperations(){const {db,user,svc,toast}=useApp();const [note,setNote]=useState({});const rows=db.loans.map(x=>[x.customerName,x.id,x.type,fmt(x.amount),fmt(x.income),x.tenure+' months',dt(x.createdAt),<Badge s={x.status}/>,x.status==='pending'?<div className="flex gap-1"><Btn className="!px-2 !py-1 !text-xs" onClick={async()=>{await svc.reviewLoan(user,x.id,'approved',note[x.id]);toast('Loan approved (demo).')}}>Approve</Btn><Btn v="dng" className="!px-2 !py-1 !text-xs" onClick={async()=>{await svc.reviewLoan(user,x.id,'rejected',note[x.id]);toast('Loan rejected (demo).')}}>Reject</Btn></div>:x.status==='approved'&&x.disbursementStatus!=='disbursed'?<Btn className="!px-2 !py-1 !text-xs" onClick={async()=>{await svc.disburseLoan(user,x.id);toast('Loan marked as disbursed (demo).')}}>Mark disbursed</Btn>:x.reviewNote||x.disbursementStatus||'—']);return <><Title t="Loan Applications" sub={`${db.loans.length} application(s) · approval and disbursement simulation`}/><Card><Table cols={['Applicant','Reference','Type','Amount','Monthly income','Tenure','Applied','Status','Action / note']} rows={rows}/>{db.loans.filter(x=>x.status==='pending').map(x=><div className="mt-3" key={x.id}><Field label={'Review note — '+x.customerName}><input className={inp} placeholder="Optional note" value={note[x.id]||''} onChange={e=>setNote({...note,[x.id]:e.target.value})}/></Field></div>)}</Card></>}
 
-/* ---------- MILESTONE 3: PAYMENT & TRANSFER DEMO ---------- */
-let demoPayments = [
- {id:'PAY-DEMO-1001',userId:'u1',method:'UPI',beneficiary:'Arya Stark',account:'FCN3003456701',amount:1250,status:'completed',risk:12,date:new Date(Date.now()-86400000).toISOString(),settlement:'settled',saga:['Debit','Credit','Notify']},
- {id:'PAY-DEMO-1002',userId:'u2',method:'NEFT',beneficiary:'John Snow',account:'FCN1001234501',amount:18500,status:'flagged',risk:87,date:new Date(Date.now()-3600000).toISOString(),settlement:'on_hold',saga:['Debit','Credit','Notify']}
-];
-let demoBeneficiaries = [
- {id:'BEN-001',userId:'u1',name:'Arya Stark',account:'FCN3003456701',bank:'FinCore Nexus',method:'UPI',verified:true},
- {id:'BEN-002',userId:'u1',name:'Rahul Sharma',account:'rahul@demo',bank:'Demo Bank',method:'UPI',verified:false}
-];
-function CustomerPayments(){
- const {user,toast}=useApp();const [method,setMethod]=useState('UPI');const [benef,setBenef]=useState('');const [amount,setAmount]=useState('');const [note,setNote]=useState('');const [confirm,setConfirm]=useState(false);const [busy,setBusy]=useState(false);const [result,setResult]=useState(null);
- const [showAdd,setShowAdd]=useState(false);const [bform,setBform]=useState({name:'',account:'',bank:'',method:'UPI'});const [receipt,setReceipt]=useState(null);
- const mine=demoBeneficiaries.filter(x=>x.userId===user.id);const history=demoPayments.filter(x=>x.userId===user.id);
- const selected=mine.find(x=>x.id===benef);
- const submit=()=>{if(!selected){toast('Select a beneficiary.','err');return}if(!Number.isFinite(+amount)||+amount<=0){toast('Enter a valid amount.','err');return}if(+amount>500000){toast('Demo limit is ₹5,00,000.','err');return}setConfirm(true)};
- const pay=async()=>{setBusy(true);await delay(500);const risk=Math.min(99,Math.round((+amount>50000?45:8)+(selected.verified?0:25)+Math.random()*15));const p={id:'PAY-'+Date.now(),userId:user.id,method,beneficiary:selected.name,account:selected.account,amount:+amount,status:risk>=70?'flagged':'completed',risk,date:new Date().toISOString(),settlement:risk>=70?'on_hold':'settled',saga:['Debit','Credit','Notify']};demoPayments.unshift(p);setBusy(false);setConfirm(false);setResult(p);setAmount('');setNote('');toast(p.status==='flagged'?'Payment flagged for risk review.':'Payment completed successfully.');};
- const addBenef=()=>{if(!bform.name.trim()||!bform.account.trim()){toast('Enter beneficiary name and account / UPI ID.','err');return}demoBeneficiaries.push({id:'BEN-'+Date.now(),userId:user.id,...bform,verified:false});setBform({name:'',account:'',bank:'',method:'UPI'});setShowAdd(false);toast('Beneficiary added (unverified demo).')};
- const download=p=>{
+/* ---------- Connected payments and settlement ---------- */
+function CustomerPayments() {
+  return USE_BACKEND ? <ConnectedCustomerPayments/> : <DemoCustomerPayments/>;
+}
+
+function AdminPayments() {
+  return USE_BACKEND ? <ConnectedAdminPayments/> : <DemoAdminPayments/>;
+}
+
+function paymentStatusLabel(status) {
+  return {
+    SUCCESS: 'completed',
+    VERIFIED: 'verified',
+    ON_HOLD: 'on hold',
+    PENDING_VERIFICATION: 'pending verification'
+  }[status] || status?.toLowerCase().replaceAll('_', ' ') || '—';
+}
+
+function usePaymentData() {
+  const {user,toast} = useApp();
+  const staff = user.role === 'admin';
+  const [data,setData] = useState(null);
+  const [error,setError] = useState('');
+  const [busy,setBusy] = useState('');
+  const [refreshing,setRefreshing] = useState(false);
+  const nextLoad = useRef(0);
+  const writing = useRef(false);
+
+  async function refresh() {
+    const load = ++nextLoad.current;
+    setRefreshing(true);
+    setError('');
+    try {
+      const [history,notifications,beneficiaries,settlements,reports] = await Promise.all([
+        listAll('/api/payments/history'),
+        listAll('/api/notifications'),
+        staff ? [] : api('/api/beneficiaries'),
+        staff ? listAll('/api/settlements') : [],
+        staff ? listAll('/api/settlements/reconciliation-report') : []
+      ]);
+      if (load === nextLoad.current) setData({history,notifications,beneficiaries,settlements,reports});
+    } catch (err) {
+      if (load === nextLoad.current) setError(err.message);
+    } finally {
+      if (load === nextLoad.current) setRefreshing(false);
+    }
+  }
+
+  useEffect(() => {
+    refresh();
+    return () => { nextLoad.current++; };
+  }, [user.id,staff]);
+
+  async function run(label, action) {
+    if (writing.current) return;
+    writing.current = true;
+    setBusy(label);
+    try {
+      await action();
+      await refresh();
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      writing.current = false;
+      setBusy('');
+    }
+  }
+
+  return {data,error,busy,refreshing,refresh,run};
+}
+
+function PaymentLoadStatus({data,error,refreshing}) {
+  return <>
+    {error && <p role="alert" className="mb-3 text-sm text-red-600">{error}</p>}
+    {refreshing && !data && <p role="status" className="mb-3 text-sm text-slate-500">Loading payments…</p>}
+  </>;
+}
+
+function ConnectedCustomerPayments() {
+  const {user,svc,toast} = useApp();
+  const {accts} = useMine();
+  const lists = usePaymentData();
+  const [form,setForm] = useState({method:'IMPS', accountId:'', beneficiaryId:'', amount:'', note:''});
+  const [intent,setIntent] = useState(null);
+  const [sendError,setSendError] = useState('');
+  const [details,setDetails] = useState(null);
+  const [add,setAdd] = useState(false);
+  const [remove,setRemove] = useState(null);
+  const activeAccounts = accts.filter(account => account.status === 'active');
+  const account = activeAccounts.find(item => item.id === form.accountId) || activeAccounts[0];
+  const beneficiaries = lists.data?.beneficiaries || [];
+  const compatible = beneficiaries.filter(item => item.beneficiaryType === (form.method === 'UPI' ? 'UPI' : 'BANK_ACCOUNT'));
+  const beneficiary = compatible.find(item => item.id === form.beneficiaryId);
+  const change = (field,value) => setForm(previous => ({...previous,[field]:value}));
+
+  function prepare(event) {
+    event.preventDefault();
+    if (!account || !beneficiary) return;
+    const amount = form.amount.trim();
+    if (!/^\d{1,15}(\.\d{1,2})?$/.test(amount) || Number(amount) <= 0) {
+      toast('Enter a positive payment amount with up to two decimal places.', 'err');
+      return;
+    }
+    setSendError('');
+    setIntent({
+      name:beneficiary.beneficiaryName,
+      body:{
+        senderAccountId:account.id, beneficiaryId:beneficiary.id, paymentMode:form.method,
+        amount, currency:account.currency, description:form.note.trim() || null
+      }
+    });
+  }
+
+  const send = () => lists.run('payment', async () => {
+    setSendError('');
+    let response;
+    try {
+      response = await submitMoney(user, '/api/payments', intent.body, false);
+    } catch (err) {
+      setSendError(err.message);
+      return;
+    }
+    setIntent(null);
+    setDetails(response);
+    change('amount','');
+    change('note','');
+    try { await svc.refresh(user); }
+    catch { toast('Payment saved. Refresh the dashboard to reload balances.', 'err'); }
+  });
+
+  return <>
+    <Title t="Payments & Transfers" sub="IMPS, NEFT and UPI simulations. Use sample recipient details.">
+      <Btn v="out" busy={lists.refreshing} disabled={!!lists.busy} onClick={lists.refresh}>Refresh payments</Btn>
+    </Title>
+    <PaymentLoadStatus {...lists}/>
+    <div className="grid gap-4 lg:grid-cols-2">
+      <Card>
+        <h2 className="font-semibold">Make a payment</h2>
+        <form className="mt-3 space-y-3" onSubmit={prepare}>
+          <Field label="Payment method">
+            <select className={inp} value={form.method} onChange={event=>setForm(previous=>({...previous,method:event.target.value,beneficiaryId:''}))}>
+              <option>IMPS</option><option>NEFT</option><option>UPI</option>
+            </select>
+          </Field>
+          <Field label="From account">
+            <select className={inp} value={account?.id || ''} required onChange={event=>change('accountId',event.target.value)}>
+              {!account && <option value="">No active accounts</option>}
+              {activeAccounts.map(item=><option key={item.id} value={item.id}>{item.nick} ••{item.no.slice(-4)} · {fmt(item.balance,item.currency)}</option>)}
+            </select>
+          </Field>
+          <Field label="Beneficiary">
+            <select className={inp} value={beneficiary?.id || ''} required onChange={event=>change('beneficiaryId',event.target.value)}>
+              <option value="">Select beneficiary</option>
+              {compatible.map(item=><option key={item.id} value={item.id}>{item.beneficiaryName} · {item.upiId||item.accountNumber}</option>)}
+            </select>
+          </Field>
+          <Field label="Amount"><input className={inp} inputMode="decimal" value={form.amount} required onChange={event=>change('amount',event.target.value)}/></Field>
+          <Field label="Note (optional)"><input className={inp} value={form.note} maxLength="255" onChange={event=>change('note',event.target.value)}/></Field>
+          <Btn disabled={!account||!beneficiary||!!lists.busy}>Review payment</Btn>
+        </form>
+      </Card>
+      <Card>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="font-semibold">Beneficiaries</h2>
+          <Btn v="out" disabled={!!lists.busy} onClick={()=>setAdd(true)}>Add beneficiary</Btn>
+        </div>
+        {!!lists.data && !beneficiaries.length && <p className="mt-3 text-sm text-slate-500">No saved beneficiaries.</p>}
+        {beneficiaries.map(item=><div className="flex flex-wrap items-center justify-between gap-2 border-b py-3 dark:border-slate-700" key={item.id}>
+          <div><div className="text-sm font-medium">{item.beneficiaryName}</div><div className="text-xs text-slate-500">{item.upiId||item.accountNumber}</div></div>
+          <Badge s={paymentStatusLabel(item.status)}/>
+          <div className="flex gap-2">
+            {!item.verified && <Btn v="out" className="!px-2 !py-1 text-xs" disabled={!!lists.busy} onClick={()=>lists.run(item.id,async()=>{
+              await api('/api/beneficiaries/'+item.id+'/verify','POST',{approved:true});
+              toast('Recipient format verified.');
+            })}>Verify format</Btn>}
+            <Btn v="out" className="!px-2 !py-1 text-xs" disabled={!!lists.busy} onClick={()=>setRemove(item)}>Remove</Btn>
+          </div>
+        </div>)}
+      </Card>
+    </div>
+    {lists.data && <>
+      <PaymentHistory rows={lists.data.history} onDetails={setDetails}/>
+      <PaymentNotifications rows={lists.data.notifications} {...lists}/>
+    </>}
+    {add && <BeneficiaryForm customerId={user.customerId} busy={!!lists.busy} onClose={()=>setAdd(false)} onAdd={body=>lists.run('beneficiary',async()=>{
+      await api('/api/beneficiaries','POST',body);
+      setAdd(false);
+      toast('Beneficiary saved.');
+    })}/>}
+    {remove && <Modal title="Remove beneficiary" onClose={()=>{if(!lists.busy)setRemove(null);}}>
+      <p className="text-sm">Remove {remove.beneficiaryName} from your saved beneficiaries? Existing payment records are retained.</p>
+      <div className="mt-4 flex justify-end gap-2">
+        <Btn v="out" disabled={!!lists.busy} onClick={()=>setRemove(null)}>Cancel</Btn>
+        <Btn v="dng" busy={!!lists.busy} onClick={()=>lists.run(remove.id,async()=>{
+          await api('/api/beneficiaries/'+remove.id,'DELETE');
+          setRemove(null);
+          change('beneficiaryId','');
+          toast('Beneficiary removed.');
+        })}>Remove beneficiary</Btn>
+      </div>
+    </Modal>}
+    {intent && <Modal title="Confirm payment" onClose={()=>{if(!lists.busy)setIntent(null);}}>
+      <p className="text-sm">Send <b>{fmt(intent.body.amount,intent.body.currency)}</b> to <b>{intent.name}</b> via {intent.body.paymentMode}?</p>
+      {sendError&&<p role="alert" className="mt-3 text-sm text-red-600">{sendError}</p>}
+      <div className="mt-4 flex justify-end gap-2">
+        <Btn v="out" disabled={!!lists.busy} onClick={()=>setIntent(null)}>Cancel</Btn>
+        <Btn busy={!!lists.busy} onClick={send}>{sendError?'Retry payment':'Confirm payment'}</Btn>
+      </div>
+    </Modal>}
+    {details && <ConnectedPaymentDetails key={details.id} initial={details} onClose={()=>setDetails(null)}/>}
+  </>;
+}
+
+function BeneficiaryForm({customerId,busy,onClose,onAdd}) {
+  const [kind,setKind] = useState('BANK_ACCOUNT');
+  function save(event) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const text = key => fields.get(key)?.trim() || null;
+    const details = kind === 'UPI' ? {upiId:text('upiId')} : {
+      accountNumber:text('accountNumber'), ifscCode:text('ifscCode'), bankName:text('bankName')
+    };
+    onAdd({customerId,beneficiaryName:text('name'),beneficiaryType:kind,...details});
+  }
+  return <Modal title="Add beneficiary" onClose={()=>{if(!busy)onClose();}}>
+    <form className="space-y-3" onSubmit={save}>
+      <Field label="Beneficiary name"><input name="name" className={inp} maxLength="150" required/></Field>
+      <Field label="Recipient type"><select className={inp} value={kind} onChange={event=>setKind(event.target.value)}>
+        <option value="BANK_ACCOUNT">Bank account</option><option value="UPI">UPI ID</option>
+      </select></Field>
+      {kind==='UPI' ? <Field label="UPI ID"><input key="upiId" name="upiId" className={inp} maxLength="100" placeholder="sample@demo" required/></Field> : <>
+        <Field label="Account number"><input name="accountNumber" className={inp} maxLength="30" required/></Field>
+        <Field label="IFSC code"><input name="ifscCode" className={inp} maxLength="11" placeholder="FINC0000123" required/></Field>
+        <Field label="Bank name (optional)"><input name="bankName" className={inp} maxLength="100"/></Field>
+      </>}
+      <Btn busy={busy}>Save beneficiary</Btn>
+    </form>
+  </Modal>;
+}
+
+function PaymentHistory({rows,onDetails}) {
+  return <Card className="mt-4">
+    <h2 className="mb-3 font-semibold">Payment history</h2>
+    <Table cols={['Reference','Date','Method','Recipient','Amount','Status','Settlement','Action']} empty="No payments yet."
+      rows={rows.map(payment=>[
+        payment.paymentReference, dt(payment.createdAt), payment.paymentMode,
+        payment.receiverUpiId||payment.receiverAccountNumber||'—', fmt(payment.amount,payment.currency),
+        <Badge s={paymentStatusLabel(payment.status)}/>, <Badge s={paymentStatusLabel(payment.settlementStatus)}/>,
+        <Btn v="out" className="!px-2 !py-1 text-xs" onClick={()=>onDetails(payment)}>Details</Btn>
+      ])}/>
+  </Card>;
+}
+
+function ConnectedPaymentDetails({initial,onClose,onReviewed}) {
+  const {toast} = useApp();
+  const [current,setCurrent] = useState(initial);
+  const [status,setStatus] = useState(null);
+  const [error,setError] = useState('');
+  const [loading,setLoading] = useState(true);
+  const [busy,setBusy] = useState(false);
+  const [reason,setReason] = useState('');
+  const base = '/api/payments/'+initial.id;
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([api(base),api(base+'/status')]).then(([payment,state])=>{
+      if (active) { setCurrent(payment); setStatus(state); }
+    }).catch(err=>{ if(active)setError(err.message); })
+      .finally(()=>{ if(active)setLoading(false); });
+    return ()=>{active=false;};
+  },[base]);
+
+  async function review(approve) {
+    setBusy(true);
+    setError('');
+    try {
+      const changed = await api(base+'/review','POST',{approve,reason:reason.trim() || null});
+      setCurrent(changed);
+      setStatus(null);
+      toast('Payment review saved.');
+      await onReviewed();
+    } catch(err) { setError(err.message); }
+    finally { setBusy(false); }
+  }
+
+  function download() {
+    const recipient = current.receiverUpiId||current.receiverAccountNumber;
+    downloadPaymentReceipt({
+      id:current.paymentReference, method:current.paymentMode, beneficiary:recipient, account:recipient,
+      currency:current.currency, amount:current.amount, date:current.processedAt||current.createdAt,
+      status:paymentStatusLabel(current.status), risk:current.fraudAssessment?.riskScore
+    },toast);
+  }
+
+  const fraud = current.fraudAssessment;
+  return <Modal title="Payment details" onClose={()=>{if(!busy)onClose();}}>
+    <dl className="grid grid-cols-2 gap-3 text-sm">
+      <div><dt>Reference</dt><dd className="font-medium">{current.paymentReference}</dd></div>
+      <div><dt>Amount</dt><dd className="font-medium">{fmt(current.amount,current.currency)}</dd></div>
+      <div><dt>Payment status</dt><dd><Badge s={paymentStatusLabel(current.status)}/></dd></div>
+      <div><dt>Settlement</dt><dd><Badge s={paymentStatusLabel(current.settlementStatus)}/></dd></div>
+      {status?.sagaStatus && <div><dt>Processing status</dt><dd>{paymentStatusLabel(status.sagaStatus)}</dd></div>}
+      {current.externalReference && <div><dt>Processing reference</dt><dd>{current.externalReference}</dd></div>}
+    </dl>
+    {fraud && <p className="mt-3 text-sm">Risk score {fraud.riskScore}/100{fraud.reasons?' · '+fraud.reasons:''}</p>}
+    {current.failureReason && <p className="mt-3 text-sm text-red-600">{current.failureReason}</p>}
+    {error && <p role="alert" className="mt-3 text-sm text-red-600">{error}</p>}
+    {onReviewed&&current.status==='ON_HOLD'&&<div className="mt-4 space-y-3">
+      <Field label="Review reason (optional)"><input className={inp} maxLength="500" value={reason} onChange={event=>setReason(event.target.value)}/></Field>
+      <div className="flex gap-2">
+        <Btn busy={busy} disabled={loading} onClick={()=>review(true)}>Approve payment</Btn>
+        <Btn v="dng" disabled={busy||loading} onClick={()=>review(false)}>Reject payment</Btn>
+      </div>
+    </div>}
+    {current.status==='SUCCESS'&&<Btn v="out" className="mt-4" onClick={download}>Download receipt</Btn>}
+  </Modal>;
+}
+
+function PaymentNotifications({rows,busy,run}) {
+  const {toast} = useApp();
+  return <Card className="mt-4">
+    <h2 className="mb-3 font-semibold">Notifications</h2>
+    <Table cols={['Date','Channel','Subject','Status','Action']} empty="No payment notifications yet."
+      rows={rows.map(item=>[dt(item.createdAt),item.channel,item.subject,<Badge s={paymentStatusLabel(item.status)}/>,
+        item.status==='FAILED' ? <Btn v="out" className="!px-2 !py-1 text-xs" disabled={!!busy} onClick={()=>run(item.id,async()=>{
+          const response=await api('/api/notifications/'+item.id+'/retry','POST');
+          toast(response.status==='SENT'?'Notification sent.':response.errorMessage||'Notification delivery failed.',response.status==='SENT'?'ok':'err');
+        })}>Retry notification</Btn> : '—'
+      ])}/>
+  </Card>;
+}
+
+function ConnectedAdminPayments() {
+  const {user,svc,toast} = useApp();
+  const lists = usePaymentData();
+  const [detail,setDetail] = useState(null);
+  const [settlement,setSettlement] = useState(null);
+  const [date,setDate] = useState(()=>new Date().toISOString().slice(0,10));
+  const data = lists.data;
+
+  async function refreshBanking() {
+    try { await svc.refresh(user); }
+    catch { toast('Payment data saved. Use Refresh to reload account summaries.', 'err'); }
+  }
+
+  const processNeft = () => lists.run('neft',async()=>{
+    const result = await api('/api/payments/neft/process-batch','POST');
+    toast(result.length ? 'NEFT batch processed.' : 'No queued NEFT payments.');
+    await refreshBanking();
+  });
+
+  return <>
+    <Title t="Payment Operations" sub="Review held payments and reconcile simulated payment activity.">
+      <div className="flex flex-wrap gap-2">
+        <Btn v="out" busy={lists.refreshing} disabled={!!lists.busy} onClick={lists.refresh}>Refresh payments</Btn>
+        <Btn busy={lists.busy==='neft'} disabled={!!lists.busy} onClick={processNeft}>Process NEFT batch</Btn>
+      </div>
+    </Title>
+    <PaymentLoadStatus {...lists}/>
+    {data && <>
+      <PaymentHistory rows={data.history} onDetails={setDetail}/>
+      <Card className="mt-4">
+        <h2 className="mb-3 font-semibold">Settlement and reconciliation</h2>
+        <div className="mb-4 flex flex-wrap items-end gap-2">
+          <Field label="Settlement date (UTC)"><input className={inp} type="date" value={date} onChange={event=>setDate(event.target.value)}/></Field>
+          <Btn disabled={!date||!!lists.busy} onClick={()=>lists.run('settle',async()=>{
+            await api('/api/settlements/process?settlementDate='+date,'POST'); toast('Settlement run completed.');
+          })}>Run settlement</Btn>
+          <Btn v="out" disabled={!date||!!lists.busy} onClick={()=>lists.run('reconcile',async()=>{
+            const report = await api('/api/settlements/reconcile?reconciliationDate='+date,'POST');
+            toast(report.mismatchCount?'Reconciliation found mismatches.':'Reconciliation matched.');
+          })}>Reconcile</Btn>
+        </div>
+        <Table cols={['Reference','Date','Payments','Status','Action']} empty="No settlement runs yet."
+          rows={data.settlements.map(item=>[item.settlementReference,item.settlementDate,item.transactionCount,
+            <Badge s={paymentStatusLabel(item.status)}/>,<Btn v="out" className="!px-2 !py-1 text-xs" disabled={!!lists.busy}
+              onClick={()=>lists.run(item.id,async()=>setSettlement(await api('/api/settlements/'+item.id)))}>View entries</Btn>
+          ])}/>
+        <h3 className="mb-2 mt-4 font-semibold">Reconciliation reports</h3>
+        <Table cols={['Date','Payments','Mismatches','Status','Result']} empty="No reconciliation reports yet."
+          rows={data.reports.map(item=>[item.reconciliationDate,item.expectedPaymentCount,item.mismatchCount,
+            <Badge s={paymentStatusLabel(item.status)}/>,<span className="whitespace-normal">{item.mismatchDetails||'—'}</span>
+          ])}/>
+      </Card>
+      <PaymentNotifications rows={data.notifications} {...lists}/>
+    </>}
+    {detail&&<ConnectedPaymentDetails key={detail.id} initial={detail} onClose={()=>setDetail(null)} onReviewed={async()=>{
+      await lists.refresh();
+      await refreshBanking();
+    }}/>}
+    {settlement&&<Modal wide title={'Settlement '+settlement.settlementReference} onClose={()=>setSettlement(null)}>
+      <Table cols={['Reference','Type','Amount']} empty="No payment entries in this run."
+        rows={settlement.entries.map(item=>[item.reference,paymentStatusLabel(item.entryType),fmt(item.amount,item.currency)])}/>
+    </Modal>}
+  </>;
+}
+
+function downloadPaymentReceipt(p,toast) {
   const jsPDF=window.jspdf?.jsPDF;
   if(!jsPDF){toast('PDF library is unavailable. Check your internet connection and refresh.','err');return;}
   const doc=new jsPDF('portrait','mm','a4');
@@ -822,8 +1225,8 @@ function CustomerPayments(){
   doc.setTextColor(30,41,59);doc.setFontSize(10);
   const details=[
    ['Transaction reference',p.id],['Payment method',p.method],['Beneficiary',p.beneficiary],
-   ['Account / UPI ID',p.account],['Amount','INR '+Number(p.amount).toFixed(2)],
-   ['Status',String(p.status).toUpperCase()],['Risk score',String(p.risk)+'/100'],['Date and time',dt(p.date)]
+   ['Account / UPI ID',p.account],['Amount',(p.currency || 'INR')+' '+Number(p.amount).toFixed(2)],
+   ['Status',String(p.status).toUpperCase()],['Risk score',p.risk == null ? '—' : String(p.risk)+'/100'],['Date and time',dt(p.date)]
   ];
   let y=61;
   details.forEach(([label,value])=>{
@@ -837,7 +1240,319 @@ function CustomerPayments(){
   doc.text('FINCORE Nexus | Payment Receipt',15,285);
   doc.save(`${p.id}-receipt.pdf`);
   toast('PDF payment receipt downloaded successfully!');
- };
+}
+
+function Loans() {
+ return USE_BACKEND ? <ConnectedLoans/> : <DemoLoans/>;
+}
+
+function ALoans() {
+ return USE_BACKEND ? <ConnectedLoanOperations/> : <DemoLoanOperations/>;
+}
+
+function loanLabel(value) {
+ return value.toLowerCase().replaceAll('_',' ');
+}
+
+function useConnectedLoans(customerId) {
+ const [data,setData]=useState({loans:[],collections:[],npa:[]});
+ const [loading,setLoading]=useState(true);
+ const [error,setError]=useState('');
+ const [version,setVersion]=useState(0);
+ const refresh=()=>setVersion(value=>value+1);
+ useEffect(()=>{
+  let active=true;
+  setLoading(true);
+  setError('');
+  const requests=customerId
+   ? [api('/api/loans/customer/'+customerId),api('/api/loans/overdue/customer/'+customerId),Promise.resolve([])]
+   : [listAll('/api/loans'),api('/api/loans/overdue'),api('/api/loans/npa')];
+  Promise.all(requests).then(([loans,collections,npa])=>{
+   if(active)setData({loans,collections,npa});
+  }).catch(err=>{
+   if(active)setError(err.message);
+  }).finally(()=>{
+   if(active)setLoading(false);
+  });
+  return()=>{active=false};
+ },[customerId,version]);
+ return {...data,loading,error,refresh};
+}
+
+function LoanApplicationForm({onApply}) {
+ const {user,toast}=useApp();
+ const {accts}=useMine();
+ const accounts=accts.filter(account=>account.status==='active');
+ const [accountId,setAccountId]=useState('');
+ const [preview,setPreview]=useState(null);
+ const [busy,setBusy]=useState('');
+ const [error,setError]=useState('');
+ const formRef=useRef(null);
+ const account=accounts.find(item=>item.id===accountId)||accounts[0];
+ const currency=account?.currency||'INR';
+
+ async function submit(action) {
+  const form=formRef.current;
+  const values=new FormData(form);
+  const principal=values.get('principal');
+  const tenure=values.get('tenure');
+  if(!principal||!tenure){
+   setError('Enter the loan amount and tenure first.');
+   return;
+  }
+  setBusy(action);
+  setError('');
+  try{
+   if(action==='preview'){
+    const params=new URLSearchParams({principal,tenureMonths:tenure});
+    setPreview(await api('/api/loans/emi-preview?'+params));
+   }else{
+    await api('/api/loans/apply','POST',{
+     customerId:user.customerId,disbursementAccountId:account.id,
+     loanType:values.get('type'),principalAmount:principal,tenureMonths:Number(tenure),
+     monthlyIncome:values.get('income'),purpose:values.get('purpose').trim()
+    });
+    form.reset();
+    setPreview(null);
+    toast('Loan application submitted.');
+    onApply();
+   }
+  }catch(err){setError(err.message)}
+  finally{setBusy('')}
+ }
+
+ return <Card>
+  <h2 className="mb-3 font-semibold">Apply for a loan</h2>
+  <form ref={formRef} onSubmit={e=>{e.preventDefault();submit('apply')}}>
+   <fieldset disabled={!!busy}>
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+     <Field label="Loan type"><select className={inp} name="type">{['PERSONAL','HOME','AUTO','EDUCATION','BUSINESS'].map(type=><option key={type} value={type}>{loanLabel(type)}</option>)}</select></Field>
+     <Field label="Disbursement account"><select className={inp} value={account?.id||''} onChange={e=>setAccountId(e.target.value)} required>
+      {!accounts.length&&<option value="">No active accounts</option>}
+      {accounts.map(item=><option key={item.id} value={item.id}>{item.no} · {item.currency}</option>)}
+     </select></Field>
+     <Field label={`Loan amount (${currency})`}><input className={inp} name="principal" type="number" min="0.01" step="0.01" required onChange={()=>setPreview(null)}/></Field>
+     <Field label="Tenure (months)"><input className={inp} name="tenure" type="number" min="1" max="360" step="1" required onChange={()=>setPreview(null)}/></Field>
+     <Field label={`Monthly income (${currency})`}><input className={inp} name="income" type="number" min="1" step="0.01" required/></Field>
+     <Field label="Loan purpose"><input className={inp} name="purpose" maxLength="500" required/></Field>
+    </div>
+    <div className="mt-3 flex flex-wrap gap-2">
+     <Btn type="button" v="out" busy={busy==='preview'} onClick={()=>submit('preview')}>Calculate EMI</Btn>
+     <Btn busy={busy==='apply'} disabled={!account}>Submit application</Btn>
+    </div>
+   </fieldset>
+   {error&&<p className="mt-3 text-sm text-red-600" role="alert">{error}</p>}
+   {preview&&<p className="mt-3 text-sm" role="status">Estimated monthly EMI <strong>{fmt(preview.monthlyEmi,currency)}</strong> at {preview.annualInterestRate}% p.a. · Total repayment {fmt(preview.totalRepayment,currency)}</p>}
+  </form>
+ </Card>;
+}
+
+function ConnectedLoanDetails({id,staff,onClose,onChange}) {
+ const {db,user,svc,toast}=useApp();
+ const [data,setData]=useState(null);
+ const [assessment,setAssessment]=useState(null);
+ const [note,setNote]=useState('');
+ const [busy,setBusy]=useState('');
+ const [error,setError]=useState('');
+ const [version,setVersion]=useState(0);
+ useEffect(()=>{
+  let active=true;
+  api('/api/loans/'+id).then(async loan=>{
+   const schedule=['DISBURSED','CLOSED'].includes(loan.status)?await api('/api/loans/'+id+'/emi-schedule'):null;
+   if(active)setData({loan,schedule});
+  }).catch(err=>{if(active)setError(err.message)});
+  return()=>{active=false};
+ },[id,version]);
+ const {loan,schedule}=data||{};
+ const currency=db.accounts.find(account=>account.id===loan?.disbursementAccountId)?.currency||'INR';
+ const reviewing=['APPLIED','UNDER_REVIEW'].includes(loan?.status);
+ const unpaid=schedule?.installments.find(installment=>installment.status!=='PAID');
+ const due=unpaid&&unpaid.dueDate<=localDay(new Date());
+
+ async function run(action) {
+  setBusy(action);
+  setError('');
+  try{
+   const path='/api/loans/'+id;
+   if(action==='pay'){
+    const result=await api(path+'/emi/'+unpaid.id+'/pay','POST');
+    if(result.status==='PAID')toast('EMI payment posted.');
+    else setError(result.failureReason||'The installment is still overdue.');
+   }else{
+    const body=action==='disburse'?{remarks:note.trim()}:action==='assess'?undefined:{reason:note.trim()};
+    const result=await api(path+'/'+action,'POST',body);
+    if(action==='assess')setAssessment(result);
+    else toast(action==='disburse'?'Loan disbursed.':action==='approve'?'Loan approved.':'Loan rejected.');
+   }
+   onChange();
+   setVersion(value=>value+1);
+   if(action==='pay'||action==='disburse')svc.refresh(user).catch(err=>toast(err.message,'err'));
+  }catch(err){setError(err.message)}
+  finally{setBusy('')}
+ }
+
+ return <Modal title={loan?.applicationNumber||'Loan details'} wide onClose={onClose}>
+  {error&&<p className="mb-3 text-sm text-red-600" role="alert">{error}</p>}
+  {!loan&&!error&&<p role="status" className="text-sm text-slate-500">Loading loan details…</p>}
+  {loan&&<>
+   <dl className="grid gap-3 text-sm sm:grid-cols-3">
+    {[[staff?'Applicant':'Loan type',staff?loan.customerName:loanLabel(loan.loanType)],['Status',<Badge s={loanLabel(loan.status)}/>],['Amount',fmt(loan.principalAmount,currency)],['Interest rate',loan.annualInterestRate+'%'],['Tenure',loan.tenureMonths+' months'],['Disbursement account',loan.disbursementAccountNumber]].map(([label,value])=>
+     <div key={label}><dt className="text-slate-500">{label}</dt><dd>{value}</dd></div>)}
+   </dl>
+   {loan.purpose&&<p className="mt-3 text-sm">Purpose · {loan.purpose}</p>}
+   {loan.decisionReason&&<p className="mt-2 text-sm">Decision · {loan.decisionReason}</p>}
+   {assessment&&<p className="mt-3 text-sm" role="status">Indicative credit score {assessment.creditScore} · {loanLabel(assessment.assessmentResult)}. {assessment.reason}</p>}
+   {staff&&(reviewing||loan.status==='APPROVED')&&<fieldset className="mt-4 space-y-3" disabled={!!busy}>
+    <Field label={loan.status==='APPROVED'?'Disbursement remarks':'Review note'}><input className={inp} maxLength={loan.status==='APPROVED'?255:500} value={note} onChange={e=>setNote(e.target.value)}/></Field>
+    <div className="flex flex-wrap gap-2">
+     {reviewing&&<><Btn v="out" busy={busy==='assess'} onClick={()=>run('assess')}>Run credit assessment</Btn><Btn busy={busy==='approve'} onClick={()=>run('approve')}>Approve loan</Btn><Btn v="dng" busy={busy==='reject'} onClick={()=>run('reject')}>Reject loan</Btn></>}
+     {loan.status==='APPROVED'&&<Btn busy={busy==='disburse'} onClick={()=>run('disburse')}>Disburse loan</Btn>}
+    </div>
+   </fieldset>}
+   {schedule&&<div className="mt-4">
+    <h3 className="font-semibold">Repayment schedule</h3>
+    <p className="mt-1 text-sm text-slate-500">Monthly EMI {fmt(schedule.monthlyEmi,currency)} · Outstanding principal {fmt(loan.outstandingBalance,currency)}</p>
+    {!staff&&loan.status==='DISBURSED'&&<p className="my-2 text-sm text-slate-500">Due installments are debited from your disbursement account. You can also pay the next installment once it is due.</p>}
+    {!staff&&loan.status==='DISBURSED'&&due&&<Btn className="mb-3" busy={busy==='pay'} onClick={()=>run('pay')}>Pay due EMI · {fmt(unpaid.emiAmount,currency)}</Btn>}
+    <Table cols={['Installment','Due date','Principal','Interest','EMI','Remaining','Status']} rows={schedule.installments.map(item=>[
+     item.installmentNumber,item.dueDate,fmt(item.principalComponent,currency),fmt(item.interestComponent,currency),
+     fmt(item.emiAmount,currency),fmt(item.remainingBalance,currency),<Badge s={loanLabel(item.status)}/>
+    ])}/>
+   </div>}
+  </>}
+ </Modal>;
+}
+
+function ConnectedLoanList({loans,staff,onSelect}) {
+ const {db}=useApp();
+ return <Card className="mt-4"><h2 className="mb-2 font-semibold">{staff?'Applications':'My loan applications'}</h2>
+  <Table cols={['Reference',...(staff?['Applicant']:[]),'Type','Amount','Status','Action']} empty="No loan applications." rows={loans.map(loan=>[
+   loan.applicationNumber,...(staff?[loan.customerName]:[]),loanLabel(loan.loanType),
+   fmt(loan.principalAmount,db.accounts.find(account=>account.id===loan.disbursementAccountId)?.currency),
+   <Badge s={loanLabel(loan.status)}/>,<Btn v="out" aria-label={'View loan '+loan.applicationNumber} onClick={()=>onSelect(loan.id)}>View loan</Btn>
+  ])}/>
+ </Card>;
+}
+
+function LoanCollectionList({loans,collections,onSelect}) {
+ const {db}=useApp();
+ const accountsById=new Map(db.accounts.map(account=>[account.id,account]));
+ const currencyByLoan=new Map(loans.map(loan=>[loan.id,accountsById.get(loan.disbursementAccountId)?.currency]));
+ return <Card className="mt-4"><h2 className="mb-2 font-semibold">Overdue collections</h2>
+  <Table cols={['Loan','Installment','Due date','Overdue amount','Status',...(onSelect?['Action']:[])]} empty="No overdue collections." rows={collections.map(item=>[
+   item.applicationNumber,item.installmentNumber,item.dueDate,fmt(item.overdueAmount,currencyByLoan.get(item.loanApplicationId)),
+   <Badge s={loanLabel(item.status)}/>,...(onSelect?[<Btn v="out" aria-label={'Update collection '+item.applicationNumber+' installment '+item.installmentNumber} onClick={()=>onSelect(item)}>Update</Btn>]:[])
+  ])}/>
+ </Card>;
+}
+
+function ConnectedLoans() {
+ const {user}=useApp();
+ const {loans,collections,loading,error,refresh}=useConnectedLoans(user.customerId);
+ const [selected,setSelected]=useState('');
+ return <>
+  <Title t="Loans & EMI"><Btn v="out" busy={loading} onClick={refresh}>Refresh loans</Btn></Title>
+  {error&&<p role="alert" className="mb-3 text-sm text-red-600">{error}</p>}
+  <LoanApplicationForm onApply={refresh}/>
+  <ConnectedLoanList loans={loans} onSelect={setSelected}/>
+  <LoanCollectionList loans={loans} collections={collections}/>
+  {selected&&<ConnectedLoanDetails key={selected} id={selected} onClose={()=>setSelected('')} onChange={refresh}/>}
+ </>;
+}
+
+function CollectionUpdate({collection,onClose,onSave}) {
+ const {toast}=useApp();
+ const [busy,setBusy]=useState(false);
+ const [error,setError]=useState('');
+ async function save(e) {
+  e.preventDefault();
+  const fields=new FormData(e.currentTarget);
+  setBusy(true);
+  setError('');
+  try{
+   await api('/api/loans/collections/'+collection.id,'PATCH',{status:fields.get('status'),remarks:fields.get('remarks').trim()});
+   toast('Collection updated.');
+   onSave();
+  }catch(err){setError(err.message)}
+  finally{setBusy(false)}
+ }
+ return <Modal title="Update collection" onClose={onClose}>
+  <form onSubmit={save} className="space-y-3">
+   <Field label="Collection status"><select className={inp} name="status" defaultValue={collection.status}>{['OPEN','IN_PROGRESS','RESOLVED','NPA_ESCALATED'].map(status=><option key={status} value={status}>{loanLabel(status)}</option>)}</select></Field>
+   <Field label="Remarks"><textarea className={inp} name="remarks" maxLength="500" defaultValue={collection.remarks||''}/></Field>
+   {error&&<p role="alert" className="text-sm text-red-600">{error}</p>}
+   <Btn busy={busy}>Save collection</Btn>
+  </form>
+ </Modal>;
+}
+
+function ConnectedLoanOperations() {
+ const {user,svc,toast}=useApp();
+ const {loans,collections,npa,loading,error,refresh}=useConnectedLoans();
+ const [selected,setSelected]=useState('');
+ const [collection,setCollection]=useState(null);
+ const [date,setDate]=useState(()=>localDay(new Date()));
+ const [busy,setBusy]=useState('');
+ const [actionError,setActionError]=useState('');
+ const [notice,setNotice]=useState('');
+ async function run(action) {
+  setBusy(action);
+  setActionError('');
+  setNotice('');
+  try{
+   if(action==='emi'){
+    const result=await api('/api/loans/emi/process-due?'+new URLSearchParams({processDate:date}),'POST');
+    setNotice(`EMI processing complete. ${result.paidCount} paid, ${result.overdueCount} overdue, ${result.skippedCount} skipped.`);
+    svc.refresh(user).catch(err=>toast(err.message,'err'));
+   }else{
+    const result=await api('/api/loans/npa/classify?'+new URLSearchParams({referenceDate:date}),'POST');
+    setNotice(`NPA classification complete. ${result.length} new classification(s).`);
+   }
+   refresh();
+  }catch(err){setActionError(err.message)}
+  finally{setBusy('')}
+ }
+ return <>
+  <Title t="Loan Applications"><Btn v="out" busy={loading} onClick={refresh}>Refresh loans</Btn></Title>
+  {error&&<p role="alert" className="mb-3 text-sm text-red-600">{error}</p>}
+  <ConnectedLoanList loans={loans} staff onSelect={setSelected}/>
+  <Card className="mt-4">
+   <h2 className="mb-3 font-semibold">EMI and NPA operations</h2>
+   <fieldset className="flex flex-wrap items-end gap-3" disabled={!!busy}>
+    <Field label="Processing date"><input className={inp} type="date" value={date} onChange={e=>setDate(e.target.value)}/></Field>
+    <Btn busy={busy==='emi'} disabled={!date} onClick={()=>run('emi')}>Process due EMIs</Btn>
+    <Btn v="out" busy={busy==='npa'} disabled={!date} onClick={()=>run('npa')}>Run NPA classification</Btn>
+   </fieldset>
+   {notice&&<p role="status" className="mt-3 text-sm">{notice}</p>}
+   {actionError&&<p role="alert" className="mt-3 text-sm text-red-600">{actionError}</p>}
+  </Card>
+  <LoanCollectionList loans={loans} collections={collections} onSelect={setCollection}/>
+  <Card className="mt-4"><h2 className="mb-2 font-semibold">Non-performing loans</h2>
+   <Table cols={['Loan','Customer','Overdue days','Classified','Status','Reason']} empty="No non-performing loans." rows={npa.map(item=>[item.applicationNumber,item.customerName,item.overdueDays,item.classificationDate,<Badge s={loanLabel(item.status)}/>,item.reason])}/>
+  </Card>
+  {selected&&<ConnectedLoanDetails key={selected} id={selected} staff onClose={()=>setSelected('')} onChange={refresh}/>}
+  {collection&&<CollectionUpdate collection={collection} onClose={()=>setCollection(null)} onSave={()=>{setCollection(null);refresh()}}/>}
+ </>;
+}
+
+/* ---------- MILESTONE 3: PAYMENT & TRANSFER DEMO ---------- */
+let demoPayments = [
+ {id:'PAY-DEMO-1001',userId:'u1',method:'UPI',beneficiary:'Arya Stark',account:'FCN3003456701',amount:1250,status:'completed',risk:12,date:new Date(Date.now()-86400000).toISOString(),settlement:'settled',saga:['Debit','Credit','Notify']},
+ {id:'PAY-DEMO-1002',userId:'u2',method:'NEFT',beneficiary:'John Snow',account:'FCN1001234501',amount:18500,status:'flagged',risk:87,date:new Date(Date.now()-3600000).toISOString(),settlement:'on_hold',saga:['Debit','Credit','Notify']}
+];
+let demoBeneficiaries = [
+ {id:'BEN-001',userId:'u1',name:'Arya Stark',account:'FCN3003456701',bank:'FinCore Nexus',method:'UPI',verified:true},
+ {id:'BEN-002',userId:'u1',name:'Rahul Sharma',account:'rahul@demo',bank:'Demo Bank',method:'UPI',verified:false}
+];
+function DemoCustomerPayments(){
+ const {user,toast}=useApp();const [method,setMethod]=useState('UPI');const [benef,setBenef]=useState('');const [amount,setAmount]=useState('');const [note,setNote]=useState('');const [confirm,setConfirm]=useState(false);const [busy,setBusy]=useState(false);const [result,setResult]=useState(null);
+ const [showAdd,setShowAdd]=useState(false);const [bform,setBform]=useState({name:'',account:'',bank:'',method:'UPI'});const [receipt,setReceipt]=useState(null);
+ const mine=demoBeneficiaries.filter(x=>x.userId===user.id);const history=demoPayments.filter(x=>x.userId===user.id);
+ const selected=mine.find(x=>x.id===benef);
+ const submit=()=>{if(!selected){toast('Select a beneficiary.','err');return}if(!Number.isFinite(+amount)||+amount<=0){toast('Enter a valid amount.','err');return}if(+amount>500000){toast('Demo limit is ₹5,00,000.','err');return}setConfirm(true)};
+ const pay=async()=>{setBusy(true);await delay(500);const risk=Math.min(99,Math.round((+amount>50000?45:8)+(selected.verified?0:25)+Math.random()*15));const p={id:'PAY-'+Date.now(),userId:user.id,method,beneficiary:selected.name,account:selected.account,amount:+amount,status:risk>=70?'flagged':'completed',risk,date:new Date().toISOString(),settlement:risk>=70?'on_hold':'settled',saga:['Debit','Credit','Notify']};demoPayments.unshift(p);setBusy(false);setConfirm(false);setResult(p);setAmount('');setNote('');toast(p.status==='flagged'?'Payment flagged for risk review.':'Payment completed successfully.');};
+ const addBenef=()=>{if(!bform.name.trim()||!bform.account.trim()){toast('Enter beneficiary name and account / UPI ID.','err');return}demoBeneficiaries.push({id:'BEN-'+Date.now(),userId:user.id,...bform,verified:false});setBform({name:'',account:'',bank:'',method:'UPI'});setShowAdd(false);toast('Beneficiary added (unverified demo).')};
+ const download=p=>downloadPaymentReceipt(p,toast);
  return <><Title t="Payments & Transfers" sub="IMPS, NEFT and UPI payments."/>
  
  <div className="grid gap-4 lg:grid-cols-5"><Card className="lg:col-span-3"><h2 className="font-semibold">Make a payment</h2><div className="mt-3 grid grid-cols-3 gap-2">{['IMPS','NEFT','UPI'].map(m=><button key={m} onClick={()=>setMethod(m)} className={cx('rounded-lg border p-3 text-sm font-semibold',method===m?'border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-900/30':'border-slate-200 dark:border-slate-700')}>{m}</button>)}</div>
@@ -853,7 +1568,7 @@ function CustomerPayments(){
  {showAdd&&<Modal title="Add beneficiary" onClose={()=>setShowAdd(false)}><div className="space-y-3"><Field label="Beneficiary name"><input className={inp} value={bform.name} onChange={e=>setBform({...bform,name:e.target.value})}/></Field><Field label="Account number / UPI ID"><input className={inp} value={bform.account} onChange={e=>setBform({...bform,account:e.target.value})}/></Field><Field label="Bank"><input className={inp} value={bform.bank} onChange={e=>setBform({...bform,bank:e.target.value})}/></Field><Field label="Preferred method"><select className={inp} value={bform.method} onChange={e=>setBform({...bform,method:e.target.value})}><option>UPI</option><option>IMPS</option><option>NEFT</option></select></Field><Btn className="w-full" onClick={addBenef}>Save beneficiary</Btn></div></Modal>}
  {result&&<Modal title="Payment result" onClose={()=>setResult(null)}><div className="space-y-2 text-sm"><div className="text-lg font-semibold">{result.status==='flagged'?'Payment held for review':'Payment completed'}</div><p>Reference: <b>{result.id}</b></p><p>Amount: <b>{fmt(result.amount)}</b></p><p>Status: <Badge s={result.status}/></p><p>Risk score: {result.risk}/100</p><div className="rounded-lg bg-slate-50 p-3 dark:bg-navy-950"><b className="text-xs">Saga workflow</b><div className="mt-2 flex items-center gap-2 text-xs">{['Debit','Credit','Notify'].map((s,i)=><React.Fragment key={s}><span className="rounded bg-emerald-100 px-2 py-1 text-emerald-800">{s} ✓</span>{i<2&&<span>→</span>}</React.Fragment>)}</div></div><Btn className="w-full" onClick={()=>download(result)}>Download receipt</Btn></div></Modal>}</>;
 }
-function AdminPayments(){
+function DemoAdminPayments(){
  const {toast}=useApp();const [filter,setFilter]=useState('all');const [selected,setSelected]=useState(null);const rows=demoPayments.filter(p=>filter==='all'||p.method===filter);
  const act=(p,status)=>{p.status=status;p.settlement=status==='completed'?'settled':status==='rejected'?'failed':'on_hold';setSelected({...p});toast('Demo payment updated: '+status)};
  return <><Title t="Payment Operations" sub="Payment monitoring, fraud review, settlement and reconciliation (demo data)."/>
@@ -884,18 +1599,86 @@ function useKycStatus(customerId) {
   return {record, setRecord, error};
 }
 
+function KycDownloads({record}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  async function download(type) {
+    setBusy(true);
+    setError('');
+    try {
+      const path = '/api/customers/' + record.customerId + '/kyc/documents/' + record.submissionId + '/' + type;
+      const file = await api(path, 'GET', undefined, undefined, 'blob');
+      const extension = {'application/pdf': 'pdf', 'image/png': 'png', 'image/jpeg': 'jpg'}[file.type] || 'bin';
+      const url = URL.createObjectURL(file);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = type + '.' + extension;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!record.submissionId) return <p className="text-sm text-slate-500">No documents submitted yet.</p>;
+  return <div className="space-y-2">
+    <p className="text-sm text-slate-500">Documents submitted {dt(record.submittedAt)}</p>
+    <div className="flex flex-wrap gap-2">
+      <Btn type="button" v="out" disabled={busy} onClick={() => download('identity')}>Download identity document</Btn>
+      <Btn type="button" v="out" disabled={busy} onClick={() => download('address')}>Download address document</Btn>
+    </div>
+    {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+  </div>;
+}
+
 function CustomerKycStatus() {
-  const {user} = useApp();
-  const {record, error} = useKycStatus(user.customerId);
+  const {user, toast} = useApp();
+  const {record, setRecord, error} = useKycStatus(user.customerId);
+  const [busy, setBusy] = useState(false);
+  const [submitError, setSubmitError] = useState('');
+  const awaitingReview = record?.kycStatus === 'PENDING' && !!record.submissionId;
+
+  async function submit(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const documents = new FormData(form);
+    if (['identity', 'address'].some(type => documents.get(type).size > 2 * 1024 * 1024)) {
+      setSubmitError('Each KYC document must be a file of up to 2 MB.');
+      return;
+    }
+    setBusy(true);
+    setSubmitError('');
+    try {
+      const path = '/api/customers/' + user.customerId + '/kyc/documents';
+      const updated = await api(path, 'POST', documents);
+      setRecord(updated);
+      toast('KYC documents submitted for staff review.');
+    } catch (err) {
+      setSubmitError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return <>
     <Title t="KYC Verification"/>
-    <Card>
+    <Card className="max-w-xl">
       {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
       {!record && !error && <p role="status" className="text-sm">Loading verification status…</p>}
       {record && <div className="space-y-3">
-        <div className="flex items-center gap-3"><span className="text-sm">Verification status</span><Badge s={record.kycStatus.toLowerCase()}/></div>
+        <div className="flex items-center gap-3"><span className="text-sm">Verification status</span><Badge s={awaitingReview ? 'awaiting review' : record.kycStatus.toLowerCase()}/></div>
         {record.kycNotes && <p className="text-sm">Review note: {record.kycNotes}</p>}
-        <p className="text-sm text-slate-500">Document submission is currently unavailable in connected mode.</p>
+        <KycDownloads key={record.submissionId} record={record}/>
+        {!awaitingReview && <form className="space-y-3 border-t pt-3" onSubmit={submit}>
+          <p className="text-sm text-slate-500">Use sample documents only. Upload a PDF, JPEG, or PNG up to 2 MB for each document.</p>
+          <Field label="Identity proof"><input className={inp} type="file" name="identity" accept=".pdf,.jpg,.jpeg,.png" required/></Field>
+          <Field label="Address proof"><input className={inp} type="file" name="address" accept=".pdf,.jpg,.jpeg,.png" required/></Field>
+          {submitError && <p role="alert" className="text-sm text-red-600">{submitError}</p>}
+          <Btn type="submit" busy={busy}>Submit for review</Btn>
+        </form>}
       </div>}
     </Card>
   </>;
@@ -963,7 +1746,8 @@ function KycReviewForm({customerId}) {
       const updated = await api('/api/customers/' + encodeURIComponent(customerId) + '/kyc', 'PATCH', {
         status: form.get('status'),
         riskLevel: form.get('riskLevel'),
-        notes: form.get('notes').trim() || null
+        notes: form.get('notes').trim() || null,
+        submissionId: record.submissionId
       });
       setRecord(updated);
       toast('KYC review saved.');
@@ -979,6 +1763,7 @@ function KycReviewForm({customerId}) {
     {!record && !error && <p role="status" className="text-sm">Loading review…</p>}
     {record && <form className="max-w-xl space-y-4" onSubmit={save}>
       <h2 className="font-semibold">{record.customerName}</h2>
+      <KycDownloads key={record.submissionId} record={record}/>
       <Field label="Verification status">
         <select className={inp} name="status" defaultValue={record.kycStatus}>
           <option value="PENDING">Pending</option>
@@ -1017,13 +1802,36 @@ function KycDocViewer({doc}){
 function DemoKycReview(){const {db,user,svc,toast}=useApp();const [notes,setNotes]=useState({});const [viewing,setViewing]=useState(null);const openDoc=(userId,u,label,doc)=>{setViewing({title:label+' — '+u.name,doc});svc.viewKycDoc(user,userId,label,doc.name)};const entries=Object.entries(db.kyc).map(([userId,k])=>({userId,k,u:db.users.find(x=>x.id===userId)})).filter(x=>x.u);const pending=entries.filter(x=>x.k.status==='submitted'||x.k.status==='under_review');const act=async(id,status)=>{try{await svc.reviewKyc(user,id,status,notes[id]);toast('KYC '+status+' (demo).')}catch(e){toast(e.message,'err')}};return <><Title t="KYC Verification Dashboard" sub={`${entries.length} application(s) · ${pending.length} awaiting review`}/><div className="mb-4 grid gap-3 sm:grid-cols-3"><Stat l="Total applications" v={entries.length}/><Stat l="Awaiting review" v={pending.length}/><Stat l="Approved" v={entries.filter(x=>x.k.status==='approved').length}/></div><div className="space-y-4">{entries.length?entries.map(({userId,k,u})=><Card key={userId}><div className="flex flex-wrap items-start justify-between gap-2"><div><h2 className="font-semibold">{u.name}</h2><p className="text-xs text-slate-500">{u.email} · {u.phone} · {k.applicationId||'KYC-'+userId}</p></div><Badge s={k.status||'draft'}/></div><div className="mt-4 grid gap-3 sm:grid-cols-2"><div className="rounded-lg bg-slate-50 p-3 text-sm dark:bg-navy-950"><div className="text-xs text-slate-500">PAN document</div><div className="flex items-center justify-between gap-2"><b className="break-all">{k.panFile||'Not provided'}</b>{k.panDoc?<Btn v="out" className="!px-2 !py-1 !text-xs" onClick={()=>openDoc(userId,u,'PAN document',k.panDoc)}>View</Btn>:k.panFile?<span className="text-xs text-slate-500">File not available</span>:null}</div></div><div className="rounded-lg bg-slate-50 p-3 text-sm dark:bg-navy-950"><div className="text-xs text-slate-500">Address proof</div><div className="flex items-center justify-between gap-2"><b className="break-all">{k.addressFile||'Not provided'}</b>{k.addressDoc?<Btn v="out" className="!px-2 !py-1 !text-xs" onClick={()=>openDoc(userId,u,'Address proof',k.addressDoc)}>View</Btn>:k.addressFile?<span className="text-xs text-slate-500">File not available</span>:null}</div></div><div className="text-sm"><span className="text-slate-500">Mobile:</span> {k.mobile||'—'} · <Badge s={k.otpVerified==='yes'?'verified':'pending'}/></div><div className="text-xs text-slate-500">Submitted / updated: {k.updatedAt?dt(k.updatedAt):'—'}</div></div>{(k.status==='submitted'||k.status==='under_review')&&<div className="mt-3 space-y-2"><Field label="Review note / rejection reason"><input className={inp} value={notes[userId]||''} onChange={e=>setNotes(v=>({...v,[userId]:e.target.value}))} placeholder="Enter note; required when rejecting"/></Field><div className="flex gap-2"><Btn onClick={()=>act(userId,'approved')}>Approve KYC</Btn><Btn v="dng" onClick={()=>{if(!notes[userId]?.trim()){toast('Enter a rejection reason first.','err');return}act(userId,'rejected')}}>Reject KYC</Btn></div></div>}{k.reviewNote&&<p className="mt-3 text-sm text-slate-500">Previous review note: {k.reviewNote}</p>}</Card>):<Card><p className="py-8 text-center text-sm text-slate-500">No KYC applications submitted yet. Customer submissions will appear here.</p></Card>}</div>{viewing&&<Modal wide title={viewing.title} onClose={()=>setViewing(null)}><KycDocViewer doc={viewing.doc}/></Modal>}</>}
 
 /* ---------- Profile ---------- */
-
-/* ---------- Profile ---------- */
 function Profile(){
- const {user,svc,toast}=useApp();const [edit,setEdit]=useState(false);const [f,setF]=useState({name:user.name,phone:user.phone,address:user.address});const [err,setErr]=useState({});const [busy,setBusy]=useState(false);
- const save=async()=>{const e={};if(f.name.trim().length<2)e.name='Enter your full name.';if(!/^\d{10}$/.test(f.phone))e.phone='Enter a 10-digit phone number.';setErr(e);if(Object.keys(e).length)return;setBusy(true);await svc.updateProfile(user,{name:f.name.trim(),phone:f.phone,address:f.address.trim()});setBusy(false);setEdit(false);toast('Profile updated')};
- return <><Title t="Profile"/><Card className="max-w-lg">{edit?<div className="space-y-3"><Field label="Full name" error={err.name}><input className={inp} value={f.name} onChange={e=>setF({...f,name:e.target.value})}/></Field><Field label="Phone" error={err.phone}><input className={inp} maxLength={10} value={f.phone} onChange={e=>setF({...f,phone:e.target.value})}/></Field><Field label="Address"><input className={inp} value={f.address} onChange={e=>setF({...f,address:e.target.value})}/></Field><div className="flex gap-2"><Btn v="out" onClick={()=>{setEdit(false);setErr({})}}>Cancel</Btn><Btn busy={busy} onClick={save}>Save changes</Btn></div></div>
-  :<><dl className="space-y-3 text-sm">{[['Name',user.name],['Email',user.email],['Phone',user.phone],['Address',user.address||'—'],['Customer since',dt(user.joined)],[USE_BACKEND?'KYC status':'Status',<Badge s={user.status}/>]].map(([k,v])=><div key={k} className="flex justify-between border-b border-slate-100 pb-2 dark:border-slate-800"><dt className="text-slate-500">{k}</dt><dd className="font-medium">{v}</dd></div>)}</dl>{!USE_BACKEND&&<Btn className="mt-4" onClick={()=>{setF({name:user.name,phone:user.phone,address:user.address});setEdit(true)}}>Edit profile</Btn>}</>}</Card></>}
+ const {user,svc,toast}=useApp();
+ const [edit,setEdit]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState('');
+ const fields=USE_BACKEND
+  ?[['firstName','First name',user.firstName,true,100],['lastName','Last name',user.lastName,true,100],
+    ['phoneNumber','Phone',user.phone,true,25],['addressLine1','Street address',user.addressLine1,false,255],['city','City',user.city,false,100]]
+  :[['name','Full name',user.name,true,100],['phone','Phone',user.phone,true,10],['address','Address',user.address,false,255]];
+ function openEditor(){setError('');setEdit(true)}
+ async function save(event){
+  event.preventDefault();
+  const values=Object.fromEntries([...new FormData(event.currentTarget)].map(([name,value])=>[name,value.trim()]));
+  if(!USE_BACKEND&&(values.name.length<2||!/^\d{10}$/.test(values.phone))){
+   setError('Enter your full name and a 10-digit phone number.');return;
+  }
+  setBusy(true);setError('');
+  try{await svc.updateProfile(user,values);setEdit(false);toast('Profile updated.');}
+  catch(err){setError(err.message)}
+  finally{setBusy(false)}
+ }
+ return <><Title t="Profile"/><Card className="max-w-lg">{edit?<form className="space-y-3" onSubmit={save}>
+  {fields.map(([name,label,value,required,maxLength])=><Field key={name} label={label}>
+   <input className={inp} name={name} defaultValue={value} required={required} maxLength={maxLength}/>
+  </Field>)}
+  {error&&<p className="text-sm text-red-600" role="alert">{error}</p>}
+  <div className="flex gap-2"><Btn type="button" v="out" disabled={busy} onClick={()=>setEdit(false)}>Cancel</Btn><Btn type="submit" busy={busy}>Save changes</Btn></div>
+ </form>:<>
+  <dl className="space-y-3 text-sm">{[['Name',user.name],['Email',user.email],['Phone',user.phone],['Address',user.address||'—'],['Customer since',dt(user.joined)],[USE_BACKEND?'KYC status':'Status',<Badge s={user.status}/>]].map(([k,v])=><div key={k} className="flex justify-between border-b border-slate-100 pb-2 dark:border-slate-800"><dt className="text-slate-500">{k}</dt><dd className="font-medium">{v}</dd></div>)}</dl>
+  <Btn className="mt-4" onClick={openEditor}>Edit profile</Btn>
+ </>}</Card></>;
+}
 
 /* ---------- Admin ---------- */
 const Stat=({l,v,s})=><Card><div className="text-sm text-slate-500">{l}</div><div className="mt-1 text-2xl font-bold text-navy-700 dark:text-blue-300">{v}</div>{s&&<div className="text-xs text-slate-500">{s}</div>}</Card>;
@@ -1035,13 +1843,69 @@ function AOverview(){
  return <><Title t="Admin Overview" sub={USE_BACKEND?"Platform summary from the backend":"Platform summary (simulated data)"}/><div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4"><Stat l="Customers" v={cust.length} s={USE_BACKEND?cust.filter(u=>u.status==='verified').length+' KYC verified':cust.filter(u=>u.status==='active').length+' active'}/><Stat l="Accounts" v={db.accounts.length} s={balances+' held'}/><Stat l="Transactions" v={db.txns.length} s={db.txns.filter(t=>t.status==='failed').length+' failed'}/><Stat l="Completed volume" v={volume}/></div>
   <div className="mt-4 grid gap-4 lg:grid-cols-2"><Card><h2 className="mb-2 font-semibold">Transactions by type</h2><div className="h-56"><RC.ResponsiveContainer><RC.PieChart><RC.Pie data={byType} dataKey="value" nameKey="name" outerRadius={80} label>{byType.map((_,i)=><RC.Cell key={i} fill={COL[i]}/>)}</RC.Pie><RC.Tooltip/><RC.Legend/></RC.PieChart></RC.ResponsiveContainer></div></Card><Card><h2 className="mb-2 font-semibold">Latest audit events</h2>{db.audit.slice(0,6).map(a=><div key={a.id} className="border-b border-slate-100 py-2 text-sm last:border-0 dark:border-slate-800"><b>{a.action}</b> · {a.actor}<div className="text-xs text-slate-500">{dt(a.date)} — {a.detail}</div></div>)}</Card></div></>}
 function ACustomers(){
- const {db,svc,user,toast}=useApp();const [q,setQ]=useState('');const list=db.users.filter(u=>u.role==='customer'&&(!USE_BACKEND||u.customerId)&&(u.name+u.email+u.phone).toLowerCase().includes(q.toLowerCase()));
+ const {db,svc,user,toast}=useApp();const [q,setQ]=useState('');const [adding,setAdding]=useState(false);const list=db.users.filter(u=>u.role==='customer'&&(!USE_BACKEND||u.customerId)&&(u.name+u.email+u.phone).toLowerCase().includes(q.toLowerCase()));
  const flip=async u=>{const s=u.status==='active'?'suspended':'active';await svc.setStatus(user,'user',u.id,s);toast(`${u.name} is now ${s}`)};
- return <><Title t="Customers" sub={`${list.length} customer(s)`}/><Card><input className={inp+' mb-4 max-w-sm'} placeholder="Search name, email, phone…" value={q} onChange={e=>setQ(e.target.value)}/><Table cols={['Name','Email','Phone','Accounts','Joined',USE_BACKEND?'KYC status':'Status','Action']} rows={list.map(u=>[u.name,u.email,u.phone,db.accounts.filter(a=>a.userId===u.id).length,dt(u.joined),<Badge s={u.status}/>,USE_BACKEND?'—':<Btn v="out" className="!py-1 !text-xs" onClick={()=>flip(u)}>{u.status==='active'?'Suspend':'Reactivate'}</Btn>])}/></Card></>}
+ return <><Title t="Customers" sub={`${list.length} customer(s)`}>{USE_BACKEND&&<Btn onClick={()=>setAdding(true)}>Add customer</Btn>}</Title><Card><input className={inp+' mb-4 max-w-sm'} placeholder="Search name, email, phone…" value={q} onChange={e=>setQ(e.target.value)}/><Table cols={['Name','Email','Phone','Accounts','Joined',USE_BACKEND?'KYC status':'Status','Action']} rows={list.map(u=>[u.name,u.email,u.phone,db.accounts.filter(a=>a.userId===u.id).length,dt(u.joined),<Badge s={u.status}/>,USE_BACKEND?'—':<Btn v="out" className="!py-1 !text-xs" onClick={()=>flip(u)}>{u.status==='active'?'Suspend':'Reactivate'}</Btn>])}/></Card>
+  {adding&&<StaffCustomerForm onClose={()=>setAdding(false)}/>}
+ </>}
 function AAccounts(){
- const {db,svc,user,toast}=useApp();const [q,setQ]=useState('');const [st,setSt]=useState('');const list=db.accounts.filter(a=>(a.no+a.nick+(db.users.find(u=>u.id===a.userId)?.name||'')).toLowerCase().includes(q.toLowerCase())&&(!st||a.status===st));
+ const {db,svc,user,toast}=useApp();const [q,setQ]=useState('');const [st,setSt]=useState('');const [opening,setOpening]=useState(false);const list=db.accounts.filter(a=>(a.no+a.nick+(db.users.find(u=>u.id===a.userId)?.name||'')).toLowerCase().includes(q.toLowerCase())&&(!st||a.status===st));
  const flip=async a=>{const s=a.status==='active'?'frozen':'active';try{await svc.setStatus(user,'account',a.id,s);toast(`${a.no} is now ${s}`)}catch(e){toast(e.message,'err')}};
- return <><Title t="Account Monitoring"/><Card><div className="mb-4 flex flex-wrap gap-2"><input className={inp+' max-w-xs'} placeholder="Search…" value={q} onChange={e=>setQ(e.target.value)}/><select className={inp+' max-w-[10rem]'} value={st} onChange={e=>setSt(e.target.value)}><option value="">All</option><option>active</option><option>frozen</option>{USE_BACKEND&&<option>closed</option>}</select></div><Table cols={['Account no.','Owner','Type','Balance','Status','Action']} rows={list.map(a=>[a.no,db.users.find(u=>u.id===a.userId)?.name,a.type,fmt(a.balance,a.currency),<Badge s={a.status}/>,a.status==='closed'?'—':<Btn v="out" className="!py-1 !text-xs" onClick={()=>flip(a)}>{a.status==='active'?'Freeze':'Unfreeze'}</Btn>])}/></Card></>}
+ return <><Title t="Account Monitoring">{USE_BACKEND&&<Btn onClick={()=>setOpening(true)}>Open account</Btn>}</Title><Card><div className="mb-4 flex flex-wrap gap-2"><input className={inp+' max-w-xs'} placeholder="Search…" value={q} onChange={e=>setQ(e.target.value)}/><select className={inp+' max-w-[10rem]'} value={st} onChange={e=>setSt(e.target.value)}><option value="">All</option><option>active</option><option>frozen</option>{USE_BACKEND&&<option>closed</option>}</select></div><Table cols={['Account no.','Owner','Type','Balance','Status','Action']} rows={list.map(a=>[a.no,db.users.find(u=>u.id===a.userId)?.name,a.type,fmt(a.balance,a.currency),<Badge s={a.status}/>,a.status==='closed'?'—':<Btn v="out" className="!py-1 !text-xs" onClick={()=>flip(a)}>{a.status==='active'?'Freeze':'Unfreeze'}</Btn>])}/></Card>
+  {opening&&<StaffAccountForm onClose={()=>setOpening(false)}/>}
+ </>}
+
+function StaffCustomerForm({onClose}){
+ const {svc,toast}=useApp();
+ const [busy,setBusy]=useState(false),[error,setError]=useState('');
+ async function save(event){
+  event.preventDefault();
+  const fields=Object.fromEntries([...new FormData(event.currentTarget)].map(([name,value])=>[name,value.trim()]));
+  setBusy(true);setError('');
+  try{await svc.createCustomer(fields);onClose();toast('Customer added.');}
+  catch(err){setError(err.message)}
+  finally{setBusy(false)}
+ }
+ return <Modal title="Add customer" onClose={()=>!busy&&onClose()}>
+  <form className="space-y-3" onSubmit={save}>
+   <Field label="First name"><input className={inp} name="firstName" maxLength="100" required/></Field>
+   <Field label="Last name"><input className={inp} name="lastName" maxLength="100" required/></Field>
+   <Field label="Email"><input className={inp} name="email" type="email" maxLength="255" required/></Field>
+   <Field label="Phone"><input className={inp} name="phoneNumber" type="tel" maxLength="25" required/></Field>
+   {error&&<p className="text-sm text-red-600" role="alert">{error}</p>}
+   <Btn type="submit" busy={busy}>Create customer</Btn>
+  </form>
+ </Modal>;
+}
+
+function StaffAccountForm({onClose}){
+ const {db,svc,toast}=useApp();
+ const [busy,setBusy]=useState(false),[error,setError]=useState('');
+ const customers=db.users.filter(user=>user.role==='customer');
+ async function save(event){
+  event.preventDefault();
+  const fields=Object.fromEntries(new FormData(event.currentTarget));
+  setBusy(true);setError('');
+  try{
+   const account=await svc.createAccount({...fields,initialBalance:fields.initialBalance||'0'});
+   onClose();toast('Account opened: '+account.no);
+  }catch(err){setError(err.message)}
+  finally{setBusy(false)}
+ }
+ return <Modal title="Open account" onClose={()=>!busy&&onClose()}>
+  {!customers.length?<p className="text-sm text-slate-500">Add a customer first.</p>:<form className="space-y-3" onSubmit={save}>
+   <Field label="Customer"><select className={inp} name="customerId" defaultValue="" required>
+    <option value="" disabled>Select a customer</option>
+    {customers.map(customer=><option key={customer.id} value={customer.id}>{customer.name} ({customer.email})</option>)}
+   </select></Field>
+   <Field label="Account type"><select className={inp} name="accountType"><option value="SAVINGS">Savings</option><option value="CHECKING">Current</option></select></Field>
+   <Field label="Currency"><select className={inp} name="currency"><option>INR</option><option>USD</option></select></Field>
+   <Field label="Initial balance"><input className={inp} name="initialBalance" type="number" step="0.01" min="0" defaultValue="0"/></Field>
+   {error&&<p className="text-sm text-red-600" role="alert">{error}</p>}
+   <Btn type="submit" busy={busy}>Create account</Btn>
+  </form>}
+ </Modal>;
+}
 function ATxns(){
  const {db}=useApp();const {out,props}=useFilter(db.txns,db);const [sel,setSel]=useState(null);
  return <><Title t="Transaction Monitoring" sub={`${out.length} transaction(s)`}/><Card><Filters {...props}/><Table cols={['Date','Ref','Type','From','To','Amount','Status']} onRow={i=>setSel(out[i])} rows={out.slice(0,100).map(t=>[dt(t.date),t.id,typeLabel[t.type],t.from?acctName(db,t.from):'—',t.to?acctName(db,t.to):'—',fmt(t.amount,t.currency),<Badge s={t.status}/>])}/></Card>{sel&&<TxDetail t={sel} onClose={()=>setSel(null)}/>}</>}

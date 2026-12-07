@@ -50,6 +50,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -241,6 +242,16 @@ class Milestone2And3IntegrationTest {
                 .andExpect(jsonPath("$.monthlyEmi").value(1066.19))
                 .andExpect(jsonPath("$.installments.length()").value(12));
 
+        mockMvc.perform(get("/api/loans/emi-preview")
+                        .header("Authorization", aliceToken)
+                        .param("principal", "12000").param("tenureMonths", "12"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.annualInterestRate").value(12.50));
+        mockMvc.perform(get("/api/loans/emi-preview")
+                        .header("Authorization", aliceToken)
+                        .param("principal", "12000").param("tenureMonths", "361"))
+                .andExpect(status().isBadRequest());
+
         // Verify customer account credited (15000 + 12000 = 27000)
         Account updatedAlice = accountRepository.findById(aliceAccount.getId()).orElseThrow();
         assertThat(updatedAlice.getBalance()).isEqualByComparingTo("27000.00");
@@ -248,6 +259,12 @@ class Milestone2And3IntegrationTest {
         var firstInstallment = loanInstallmentRepository.findByLoanApplicationIdOrderByInstallmentNumberAsc(loanId).getFirst();
         String dueDate = firstInstallment.getDueDate().toString();
         String accountRoute = "/api/accounts/" + aliceAccount.getId();
+        String installmentRoute = "/api/loans/" + loanId + "/emi/";
+
+        mockMvc.perform(post(installmentRoute + firstInstallment.getId() + "/pay").header("Authorization", bobToken))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(post(installmentRoute + firstInstallment.getId() + "/pay").header("Authorization", aliceToken))
+                .andExpect(status().isUnprocessableEntity());
 
         mockMvc.perform(post(accountRoute + "/transactions/withdraw")
                         .header("Authorization", aliceToken)
@@ -297,6 +314,41 @@ class Milestone2And3IntegrationTest {
 
         assertThat(accountRepository.findById(aliceAccount.getId()).orElseThrow().getBalance())
                 .isEqualByComparingTo("433.81");
+
+        var installments = loanInstallmentRepository.findByLoanApplicationIdOrderByInstallmentNumberAsc(loanId);
+        var second = installments.get(1);
+        var third = installments.get(2);
+        // Move these test installments into the due window without changing the application clock.
+        second.setDueDate(LocalDate.now().minusDays(1));
+        third.setDueDate(LocalDate.now());
+        loanInstallmentRepository.save(second);
+        loanInstallmentRepository.save(third);
+
+        mockMvc.perform(post(installmentRoute + third.getId() + "/pay").header("Authorization", aliceToken))
+                .andExpect(status().isUnprocessableEntity());
+        mockMvc.perform(post(installmentRoute + second.getId() + "/pay").header("Authorization", aliceToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("OVERDUE"));
+
+        mockMvc.perform(post(accountRoute + "/transactions/deposit")
+                        .header("Authorization", aliceToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(new DepositRequest(new BigDecimal("1500.00"), "Fund customer EMI payment", null))))
+                .andExpect(status().isOk());
+        var paid = mockMvc.perform(post(installmentRoute + second.getId() + "/pay").header("Authorization", aliceToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PAID"))
+                .andReturn();
+        String paidTransactionId = objectMapper.readTree(paid.getResponse().getContentAsString()).get("paidTransactionId").asText();
+        mockMvc.perform(post(installmentRoute + second.getId() + "/pay").header("Authorization", aliceToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.paidTransactionId").value(paidTransactionId));
+
+        assertThat(loanCollectionRepository.findByLoanInstallmentId(second.getId()).orElseThrow().getStatus().name())
+                .isEqualTo("RESOLVED");
+        assertThat(loanInstallmentRepository.findById(third.getId()).orElseThrow().getStatus().name()).isEqualTo("PENDING");
+        assertThat(accountRepository.findById(aliceAccount.getId()).orElseThrow().getBalance())
+                .isEqualByComparingTo("867.62");
     }
 
     @Test

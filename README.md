@@ -4,9 +4,10 @@ Local demo for the FINCORE Nexus Digital Banking Platform. Run it with the Sprin
 
 ## Included
 
-- Connected customer and admin sign-in, accounts, deposits, withdrawals, transfers, transaction history, and PDF statements.
-- Backend-backed audit logs, customer KYC status, and staff KYC review.
-- Fixed statement totals across pages and due EMI processing. A failed EMI creates a collection, and a successful retry resolves it.
+- Connected customer and admin sign-in, profile updates, staff onboarding and account opening, transactions, and PDF statements.
+- Loan applications, staff decisions and disbursement, EMI schedules and repayments, and overdue collections.
+- Simulated IMPS, NEFT, and UPI payments, beneficiaries, fraud review, settlement, reconciliation, and notification history.
+- KYC document submission with sample files, manual staff review, and backend audit logs.
 
 ## Run locally
 
@@ -29,7 +30,7 @@ export DB_PASSWORD
 mvn -f backend/pom.xml spring-boot:run -Dspring-boot.run.arguments=--server.address=127.0.0.1
 ```
 
-In a second terminal, run `npm ci` and `npm run dev`. Open [the frontend](http://127.0.0.1:5173/) or [Swagger UI](http://127.0.0.1:8080/swagger-ui.html).
+In a second terminal, run `npm ci` and `npm run dev`. Open [the frontend](http://127.0.0.1:5173/) or [Swagger UI](http://127.0.0.1:8080/swagger-ui.html). Flyway applies any new database migrations on startup.
 
 ## Demo logins
 
@@ -41,4 +42,4 @@ Spring Boot creates the sample customer and accounts on startup.
 ## Demo limitations
 
 - Use [standalone demo mode](http://127.0.0.1:5173/?mode=demo) to explore the frontend without the backend. Changes reset on refresh.
-- Loan and payment screens still use demo data. KYC document upload and verification still need backend support.
+- Connected mode stores sample transactions and KYC submissions in PostgreSQL. Payment rails and notification delivery are simulated. KYC verification uses manual staff review.
