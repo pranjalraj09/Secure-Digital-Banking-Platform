@@ -1,5 +1,6 @@
 package com.fincore.nexus.controller;
 
+import com.fincore.nexus.config.LoanProperties;
 import com.fincore.nexus.dto.request.LoanApplicationRequest;
 import com.fincore.nexus.dto.request.LoanDecisionRequest;
 import com.fincore.nexus.dto.request.LoanDisbursementRequest;
@@ -9,6 +10,7 @@ import com.fincore.nexus.dto.response.EmiBatchResultResponse;
 import com.fincore.nexus.dto.response.LoanApplicationResponse;
 import com.fincore.nexus.dto.response.LoanCollectionResponse;
 import com.fincore.nexus.dto.response.LoanDisbursementResponse;
+import com.fincore.nexus.dto.response.LoanInstallmentResponse;
 import com.fincore.nexus.dto.response.LoanRepaymentScheduleResponse;
 import com.fincore.nexus.dto.response.NpaRecordResponse;
 import com.fincore.nexus.service.CreditAssessmentService;
@@ -55,19 +57,22 @@ public class LoanController {
     private final LoanDisbursementSagaService disbursementSagaService;
     private final EmiCollectionService emiCollectionService;
     private final NpaClassificationService npaClassificationService;
+    private final LoanProperties loanProperties;
 
     public LoanController(LoanService loanService,
                           CreditAssessmentService creditAssessmentService,
                           EmiCalculationService emiCalculationService,
                           LoanDisbursementSagaService disbursementSagaService,
                           EmiCollectionService emiCollectionService,
-                          NpaClassificationService npaClassificationService) {
+                          NpaClassificationService npaClassificationService,
+                          LoanProperties loanProperties) {
         this.loanService = loanService;
         this.creditAssessmentService = creditAssessmentService;
         this.emiCalculationService = emiCalculationService;
         this.disbursementSagaService = disbursementSagaService;
         this.emiCollectionService = emiCollectionService;
         this.npaClassificationService = npaClassificationService;
+        this.loanProperties = loanProperties;
     }
 
     @PostMapping("/apply")
@@ -161,14 +166,35 @@ public class LoanController {
         return ResponseEntity.ok(emiCalculationService.getScheduleByLoanId(id));
     }
 
+    @PostMapping("/{id}/emi/{installmentId}/pay")
+    @PreAuthorize("hasRole('CUSTOMER') and @accountSecurityService.isLoanOwner(authentication, #id)")
+    @Operation(summary = "Pay Due EMI", description = "Collect the earliest due installment from the customer's disbursement account")
+    public ResponseEntity<LoanInstallmentResponse> payDueInstallment(@PathVariable UUID id,
+                                                                     @PathVariable UUID installmentId,
+                                                                     Authentication auth,
+                                                                     HttpServletRequest request) {
+        return ResponseEntity.ok(emiCollectionService.payDueInstallment(id, installmentId, auth.getName(), request.getRemoteAddr()));
+    }
+
     @GetMapping("/emi-preview")
     @PreAuthorize("isAuthenticated()")
     @Operation(summary = "Preview EMI Schedule", description = "Calculate EMI, total interest, total repayment, and amortization schedule preview")
     public ResponseEntity<LoanRepaymentScheduleResponse> previewEmiSchedule(
             @RequestParam BigDecimal principal,
-            @RequestParam BigDecimal annualInterestRate,
+            @RequestParam(required = false) BigDecimal annualInterestRate,
             @RequestParam int tenureMonths) {
-        return ResponseEntity.ok(emiCalculationService.previewSchedule(principal, annualInterestRate, tenureMonths, LocalDate.now()));
+        var credit = loanProperties.getCredit();
+        BigDecimal rate = annualInterestRate == null ? credit.getBaseInterestRate() : annualInterestRate;
+        if (principal.compareTo(credit.getMinAmount()) < 0 || principal.compareTo(credit.getMaxAmount()) > 0) {
+            throw new IllegalArgumentException("Loan principal is outside the permitted range");
+        }
+        if (tenureMonths < credit.getMinTenureMonths() || tenureMonths > credit.getMaxTenureMonths() || tenureMonths > 360) {
+            throw new IllegalArgumentException("Loan tenure is outside the permitted range");
+        }
+        if (rate.signum() < 0 || rate.compareTo(BigDecimal.valueOf(40)) > 0) {
+            throw new IllegalArgumentException("Annual interest rate must be between 0 and 40 percent");
+        }
+        return ResponseEntity.ok(emiCalculationService.previewSchedule(principal, rate, tenureMonths, LocalDate.now()));
     }
 
     @PostMapping("/emi/process-due")

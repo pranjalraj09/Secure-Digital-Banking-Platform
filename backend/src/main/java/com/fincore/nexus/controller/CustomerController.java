@@ -6,6 +6,7 @@ import com.fincore.nexus.dto.request.UpdateCustomerRequest;
 import com.fincore.nexus.dto.response.AccountResponse;
 import com.fincore.nexus.dto.response.CustomerResponse;
 import com.fincore.nexus.dto.response.KycResponse;
+import com.fincore.nexus.entity.KycSubmission;
 import com.fincore.nexus.service.CustomerService;
 import com.fincore.nexus.service.KycService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -16,7 +17,11 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
@@ -28,8 +33,11 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RequestPart;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.UUID;
 
@@ -101,6 +109,34 @@ public class CustomerController {
     @Operation(summary = "Get KYC Status", description = "View KYC verification state and risk assessment")
     public ResponseEntity<KycResponse> getKycStatus(@PathVariable UUID id) {
         return ResponseEntity.ok(kycService.getKycStatus(id));
+    }
+
+    @PostMapping(value = "/{id}/kyc/documents", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @PreAuthorize("hasRole('CUSTOMER') and @accountSecurityService.resolveCustomerId(authentication).orElse(null) == #id")
+    @Operation(summary = "Submit identity and address documents for KYC review")
+    public ResponseEntity<KycResponse> submitKycDocuments(
+            @PathVariable UUID id, @RequestPart("identity") MultipartFile identity,
+            @RequestPart("address") MultipartFile address, Authentication auth, HttpServletRequest request) throws IOException {
+        return ResponseEntity.ok(kycService.submitDocuments(id, identity, address, auth.getName(), request.getRemoteAddr()));
+    }
+
+    @GetMapping("/{id}/kyc/documents/{submissionId}/{type}")
+    @PreAuthorize("hasAnyRole('TELLER', 'ADMIN', 'MANAGER') or (hasRole('CUSTOMER') and @accountSecurityService.resolveCustomerId(authentication).orElse(null) == #id)")
+    @Operation(summary = "Download one document from the current KYC submission")
+    public ResponseEntity<byte[]> downloadKycDocument(@PathVariable UUID id, @PathVariable UUID submissionId,
+                                                       @PathVariable String type) {
+        KycSubmission.Document document = kycService.getDocument(id, submissionId, type);
+        MediaType contentType = switch (document.extension()) {
+            case "pdf" -> MediaType.APPLICATION_PDF;
+            case "jpg" -> MediaType.IMAGE_JPEG;
+            case "png" -> MediaType.IMAGE_PNG;
+            default -> MediaType.APPLICATION_OCTET_STREAM;
+        };
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .contentType(contentType)
+                .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment().filename(document.filename()).build().toString())
+                .body(document.content());
     }
 
     @PatchMapping("/{id}/kyc")
