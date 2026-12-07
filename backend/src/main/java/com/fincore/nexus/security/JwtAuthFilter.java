@@ -23,7 +23,7 @@ public class JwtAuthFilter extends OncePerRequestFilter {
 
     public JwtAuthFilter(
             DevJwtService devJwtService,
-            @Value("${banking.dev-auth.enabled:true}") boolean devAuthEnabled) {
+            @Value("${banking.dev-auth.enabled:false}") boolean devAuthEnabled) {
         this.devJwtService = devJwtService;
         this.devAuthEnabled = devAuthEnabled;
     }
@@ -37,7 +37,8 @@ public class JwtAuthFilter extends OncePerRequestFilter {
         if (StringUtils.hasText(token) && devJwtService.validateToken(token)) {
             var authentication = devJwtService.getAuthentication(token);
             SecurityContextHolder.getContext().setAuthentication(authentication);
-        } else if (devAuthEnabled && SecurityContextHolder.getContext().getAuthentication() == null) {
+        } else if (!StringUtils.hasText(token) && devAuthEnabled && LocalRequest.isLoopback(request)
+                && SecurityContextHolder.getContext().getAuthentication() == null) {
             // Optional development header support for local testing convenience:
             // e.g. "X-Dev-Role: TELLER", "X-Dev-User: teller@fincore.com"
             String devRole = request.getHeader("X-Dev-Role");

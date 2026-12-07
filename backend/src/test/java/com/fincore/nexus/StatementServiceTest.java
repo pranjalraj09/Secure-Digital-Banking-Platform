@@ -28,8 +28,6 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -41,6 +39,9 @@ class StatementServiceTest {
     @Mock
     private TransactionRepository transactionRepository;
 
+    @Mock
+    private TransactionRepository.StatementTotals totals;
+
     private StatementService statementService;
 
     @BeforeEach
@@ -49,7 +50,7 @@ class StatementServiceTest {
     }
 
     @Test
-    @DisplayName("Should generate statement with correct deposit, withdrawal totals and balances")
+    @DisplayName("Statement totals and balances cover the full date range on every page")
     void testGenerateStatementSuccess() {
         UUID accountId = UUID.randomUUID();
         Customer customer = new Customer(UUID.randomUUID(), "John", "Smith", "john@fincore.bank", "+1-555-1234",
@@ -71,13 +72,26 @@ class StatementServiceTest {
                 TransactionStatus.COMPLETED, "Withdrawal", "REF-1");
         t1.setTimestamp(now.minus(5, ChronoUnit.DAYS));
 
-        List<Transaction> txns = List.of(t2, t1);
+        Transaction failed = new Transaction(UUID.randomUUID(), account, TransactionType.WITHDRAWAL,
+                BigDecimal.valueOf(20000), t2.getResultingBalance(), t2.getResultingBalance(),
+                TransactionStatus.FAILED, "Failed withdrawal", "REF-3");
+        failed.setTimestamp(now.minus(1, ChronoUnit.DAYS));
 
+        PageRequest firstPage = PageRequest.of(0, 1);
+        PageRequest secondPage = PageRequest.of(1, 1);
         when(accountRepository.findById(accountId)).thenReturn(Optional.of(account));
-        when(transactionRepository.findByAccountIdAndTimestampBetweenOrderByTimestampDesc(eq(accountId), any(), any(), any()))
-                .thenReturn(new PageImpl<>(txns, PageRequest.of(0, 50), 2));
+        when(transactionRepository.findByAccountIdAndTimestampBetweenOrderByTimestampDescIdDesc(accountId, start, end, firstPage))
+                .thenReturn(new PageImpl<>(List.of(failed), firstPage, 3));
+        when(transactionRepository.findByAccountIdAndTimestampBetweenOrderByTimestampDescIdDesc(accountId, start, end, secondPage))
+                .thenReturn(new PageImpl<>(List.of(t2), secondPage, 3));
+        when(transactionRepository.summarizeStatement(accountId, TransactionStatus.COMPLETED, start, end)).thenReturn(totals);
+        when(totals.getCredits()).thenReturn(Optional.of(t2.getAmount()));
+        when(totals.getDebits()).thenReturn(Optional.of(t1.getAmount()));
+        when(transactionRepository.findFirstByAccountIdAndStatusOrderByTimestampAscIdAsc(accountId, TransactionStatus.COMPLETED))
+                .thenReturn(Optional.of(t1));
 
-        AccountStatementResponse statement = statementService.generateStatement(accountId, start, end, PageRequest.of(0, 50));
+        AccountStatementResponse statement = statementService.generateStatement(accountId, start, end, firstPage);
+        AccountStatementResponse next = statementService.generateStatement(accountId, start, end, secondPage);
 
         assertThat(statement).isNotNull();
         assertThat(statement.accountNumber()).isEqualTo("1234-5678-9012");
@@ -86,7 +100,39 @@ class StatementServiceTest {
         assertThat(statement.totalWithdrawals()).isEqualByComparingTo(BigDecimal.valueOf(500.00));
         assertThat(statement.openingBalance()).isEqualByComparingTo(BigDecimal.valueOf(10947.50));
         assertThat(statement.closingBalance()).isEqualByComparingTo(BigDecimal.valueOf(12847.50));
-        assertThat(statement.transactionCount()).isEqualTo(2);
+        assertThat(statement.transactionCount()).isEqualTo(3);
+        assertThat(statement.transactions().getFirst().status()).isEqualTo(TransactionStatus.FAILED);
+        assertThat(next.transactions().getFirst().id()).isEqualTo(t2.getId());
+        assertThat(next.totalDeposits()).isEqualByComparingTo(statement.totalDeposits());
+        assertThat(next.totalWithdrawals()).isEqualByComparingTo(statement.totalWithdrawals());
+        assertThat(next.openingBalance()).isEqualByComparingTo(statement.openingBalance());
+        assertThat(next.closingBalance()).isEqualByComparingTo(statement.closingBalance());
+    }
+
+    @Test
+    @DisplayName("An empty historical statement carries forward the balance before its date range")
+    void testEmptyHistoricalStatement() {
+        UUID accountId = UUID.randomUUID();
+        Account account = new Account(accountId, "1234-5678-9012", new Customer(), AccountType.SAVINGS, "USD", BigDecimal.valueOf(1000));
+        Transaction previous = new Transaction(null, account, TransactionType.DEPOSIT, BigDecimal.valueOf(250),
+                BigDecimal.ZERO, BigDecimal.valueOf(250), TransactionStatus.COMPLETED, "Deposit", "REF");
+        Instant start = Instant.parse("2025-06-01T00:00:00Z");
+        Instant end = start.plus(30, ChronoUnit.DAYS);
+        PageRequest page = PageRequest.of(0, 50);
+        when(accountRepository.findById(accountId)).thenReturn(Optional.of(account));
+        when(transactionRepository.findByAccountIdAndTimestampBetweenOrderByTimestampDescIdDesc(accountId, start, end, page))
+                .thenReturn(new PageImpl<>(List.of()));
+        when(transactionRepository.summarizeStatement(accountId, TransactionStatus.COMPLETED, start, end)).thenReturn(totals);
+        when(totals.getCredits()).thenReturn(Optional.empty());
+        when(totals.getDebits()).thenReturn(Optional.empty());
+        when(transactionRepository.findFirstByAccountIdAndStatusAndTimestampBeforeOrderByTimestampDescIdDesc(accountId, TransactionStatus.COMPLETED, start))
+                .thenReturn(Optional.of(previous));
+
+        AccountStatementResponse statement = statementService.generateStatement(accountId, start, end, page);
+
+        assertThat(statement.transactions()).isEmpty();
+        assertThat(statement.openingBalance()).isEqualByComparingTo("250");
+        assertThat(statement.closingBalance()).isEqualByComparingTo("250");
     }
 
     @Test

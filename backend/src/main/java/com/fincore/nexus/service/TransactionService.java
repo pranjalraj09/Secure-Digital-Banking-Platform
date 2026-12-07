@@ -150,7 +150,7 @@ public class TransactionService {
         return response;
     }
 
-    @Transactional
+    @Transactional(noRollbackFor = {InsufficientFundsException.class, AccountFrozenException.class, AccountClosedException.class})
     public TransactionResponse withdraw(UUID accountId, WithdrawRequest req, String idempotencyKey, String actor, String ip) {
         // Idempotency check
         if (idempotencyKey != null && !idempotencyKey.isBlank()) {

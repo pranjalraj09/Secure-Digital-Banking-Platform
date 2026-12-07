@@ -36,6 +36,6 @@ public class OpenApiConfig {
                                         .type(SecurityScheme.Type.HTTP)
                                         .scheme("bearer")
                                         .bearerFormat("JWT")
-                                        .description("Enter your JWT token or generate one using /api/auth/token")));
+                                        .description("Use a JWT issued by the backend. Local demo sign-in is available at /api/auth/demo-login when enabled.")));
     }
 }

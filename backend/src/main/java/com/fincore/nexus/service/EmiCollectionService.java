@@ -22,7 +22,10 @@ import com.fincore.nexus.repository.LoanInstallmentRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -42,17 +45,21 @@ public class EmiCollectionService {
     private final LoanCollectionRepository loanCollectionRepository;
     private final TransactionService transactionService;
     private final AuditService auditService;
+    private final TransactionTemplate installmentTransaction;
 
     public EmiCollectionService(LoanInstallmentRepository installmentRepository,
                                 LoanApplicationRepository loanApplicationRepository,
                                 LoanCollectionRepository loanCollectionRepository,
                                 TransactionService transactionService,
-                                AuditService auditService) {
+                                AuditService auditService,
+                                PlatformTransactionManager transactionManager) {
         this.installmentRepository = installmentRepository;
         this.loanApplicationRepository = loanApplicationRepository;
         this.loanCollectionRepository = loanCollectionRepository;
         this.transactionService = transactionService;
         this.auditService = auditService;
+        this.installmentTransaction = new TransactionTemplate(transactionManager);
+        this.installmentTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
     public EmiBatchResultResponse processDueInstallments(LocalDate processDate, String actor, String ip) {
@@ -68,36 +75,32 @@ public class EmiCollectionService {
         int skippedCount = 0;
 
         for (LoanInstallment installment : dueInstallments) {
-            String debitRef = "EMI-" + installment.getId();
-            if (installment.getStatus() == InstallmentStatus.PAID
-                    || installment.getPaidTransactionId() != null
-                    || installmentRepository.existsByDebitReference(debitRef)) {
-                skippedCount++;
-                continue;
-            }
-
-            boolean collected = processSingleInstallment(installment.getId(), effectiveDate, debitRef, actor, ip);
-            if (collected) {
-                paidCount++;
-            } else {
-                overdueCount++;
+            CollectionOutcome outcome = installmentTransaction.execute(status ->
+                    processSingleInstallment(installment.getLoanApplication().getId(), installment.getId(), effectiveDate, actor, ip));
+            switch (outcome) {
+                case PAID -> paidCount++;
+                case OVERDUE -> overdueCount++;
+                case SKIPPED -> skippedCount++;
             }
         }
 
         return new EmiBatchResultResponse(effectiveDate, dueInstallments.size(), paidCount, overdueCount, skippedCount);
     }
 
-    @Transactional
-    public boolean processSingleInstallment(UUID installmentId, LocalDate effectiveDate, String debitRef, String actor, String ip) {
+    private CollectionOutcome processSingleInstallment(UUID loanId, UUID installmentId, LocalDate effectiveDate, String actor, String ip) {
+        // Serialize collection on the loan before reading the current installment state.
+        LoanApplication loan = loanApplicationRepository.findByIdWithLock(loanId)
+                .orElseThrow(() -> new ResourceNotFoundException("Loan not found"));
         LoanInstallment installment = installmentRepository.findById(installmentId)
                 .orElseThrow(() -> new ResourceNotFoundException("Installment not found with ID: " + installmentId));
 
-        if (installment.getStatus() == InstallmentStatus.PAID || installment.getPaidTransactionId() != null) {
-            return true;
+        String debitRef = "EMI-" + installmentId;
+        if (loan.getStatus() != LoanStatus.DISBURSED
+                || installment.getStatus() == InstallmentStatus.PAID
+                || installment.getPaidTransactionId() != null
+                || installmentRepository.existsByDebitReference(debitRef)) {
+            return CollectionOutcome.SKIPPED;
         }
-
-        LoanApplication loan = loanApplicationRepository.findByIdWithLock(installment.getLoanApplication().getId())
-                .orElseThrow(() -> new ResourceNotFoundException("Loan not found"));
 
         BigDecimal emiAmount = installment.getEmiAmount().setScale(2, RoundingMode.HALF_UP);
         UUID accountId = loan.getDisbursementAccount().getId();
@@ -108,7 +111,8 @@ public class EmiCollectionService {
                     new WithdrawRequest(emiAmount,
                             "Auto EMI debit #" + installment.getInstallmentNumber() + " for loan " + loan.getApplicationNumber(),
                             debitRef),
-                    debitRef,
+                    // The loan lock and paid state prevent repeat debits without a separate idempotency commit.
+                    null,
                     actor != null ? actor : "SYSTEM_EMI_DEBIT",
                     ip != null ? ip : "127.0.0.1"
             );
@@ -144,7 +148,7 @@ public class EmiCollectionService {
             auditService.logAction(actor, "EMI_AUTO_DEBIT", "LOAN", loan.getId().toString(), "SUCCESS", ip,
                     String.format("Collected EMI #%d amount %s; remaining loan balance %s",
                             installment.getInstallmentNumber(), emiAmount, loan.getOutstandingBalance()));
-            return true;
+            return CollectionOutcome.PAID;
 
         } catch (InsufficientFundsException | AccountFrozenException | AccountClosedException ex) {
             int overdueDays = (int) Math.max(0, ChronoUnit.DAYS.between(installment.getDueDate(), effectiveDate));
@@ -179,8 +183,12 @@ public class EmiCollectionService {
 
             log.warn("Auto EMI debit failed for loan {} installment #{}: {}", loan.getApplicationNumber(),
                     installment.getInstallmentNumber(), ex.getMessage());
-            return false;
+            return CollectionOutcome.OVERDUE;
         }
+    }
+
+    private enum CollectionOutcome {
+        PAID, OVERDUE, SKIPPED
     }
 
     @Transactional(readOnly = true)

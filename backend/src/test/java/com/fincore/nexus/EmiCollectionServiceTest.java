@@ -29,6 +29,9 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -40,7 +43,9 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -56,6 +61,8 @@ class EmiCollectionServiceTest {
     private TransactionService transactionService;
     @Mock
     private AuditService auditService;
+    @Mock
+    private PlatformTransactionManager transactionManager;
 
     private EmiCollectionService emiCollectionService;
     private LoanApplication loan;
@@ -66,7 +73,9 @@ class EmiCollectionServiceTest {
     void setUp() {
         emiCollectionService = new EmiCollectionService(
                 installmentRepository, loanApplicationRepository, loanCollectionRepository,
-                transactionService, auditService);
+                transactionService, auditService, transactionManager);
+        when(transactionManager.getTransaction(any(TransactionDefinition.class)))
+                .thenReturn(new SimpleTransactionStatus());
 
         Customer customer = new Customer(UUID.randomUUID(), "Sam", "Payer", "sam@bank.com", "+1-555-7777",
                 null, null, null, null, null, "USA");
@@ -105,7 +114,7 @@ class EmiCollectionServiceTest {
         when(installmentRepository.existsByDebitReference("EMI-" + installment.getId())).thenReturn(false);
         when(installmentRepository.findById(installment.getId())).thenReturn(Optional.of(installment));
         when(loanApplicationRepository.findByIdWithLock(loan.getId())).thenReturn(Optional.of(loan));
-        when(transactionService.withdraw(eq(account.getId()), any(WithdrawRequest.class), eq("EMI-" + installment.getId()), any(), any()))
+        when(transactionService.withdraw(eq(account.getId()), any(WithdrawRequest.class), isNull(), any(), any()))
                 .thenReturn(new TransactionResponse(txnId, account.getId(), account.getAccountNumber(),
                         TransactionType.WITHDRAWAL, BigDecimal.valueOf(1000), BigDecimal.valueOf(5000),
                         BigDecimal.valueOf(4000), TransactionStatus.COMPLETED, "EMI", "EMI-REF", null, Instant.now()));
@@ -119,6 +128,7 @@ class EmiCollectionServiceTest {
         assertThat(result.overdueCount()).isEqualTo(0);
         assertThat(installment.getStatus()).isEqualTo(InstallmentStatus.PAID);
         assertThat(installment.getPaidTransactionId()).isEqualTo(txnId);
+        assertThat(installment.getDebitReference()).isEqualTo("EMI-" + installment.getId());
         assertThat(loan.getOutstandingBalance()).isEqualByComparingTo("9100.00");
     }
 
@@ -151,6 +161,24 @@ class EmiCollectionServiceTest {
         assertThat(colCaptor.getValue().getStatus()).isEqualTo(CollectionStatus.OPEN);
         assertThat(colCaptor.getValue().getOverdueAmount()).isEqualByComparingTo("1000.00");
         assertThat(colCaptor.getValue().getOverdueDays()).isEqualTo(5);
+    }
+
+    @Test
+    void skipsInstallmentThatAnotherBatchPaidAfterDueListWasRead() {
+        LocalDate today = installment.getDueDate();
+        LoanInstallment paid = new LoanInstallment();
+        paid.setStatus(InstallmentStatus.PAID);
+
+        when(installmentRepository.findDueInstallments(eq(today), any(), eq(LoanStatus.DISBURSED)))
+                .thenReturn(List.of(installment));
+        when(loanApplicationRepository.findByIdWithLock(loan.getId())).thenReturn(Optional.of(loan));
+        when(installmentRepository.findById(installment.getId())).thenReturn(Optional.of(paid));
+
+        EmiBatchResultResponse result = emiCollectionService.processDueInstallments(today, "SYSTEM", "127.0.0.1");
+
+        assertThat(result.skippedCount()).isEqualTo(1);
+        assertThat(result.paidCount()).isZero();
+        verifyNoInteractions(transactionService);
     }
 }
 

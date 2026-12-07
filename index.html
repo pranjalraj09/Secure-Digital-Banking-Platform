@@ -15,8 +15,9 @@
 <script type="text/babel">
 const {useState,useMemo,useEffect,useRef,createContext,useContext}=React;
 const RC=window.Recharts;
-const fmt=n=>'₹'+Number(n).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2});
+const fmt=(n,currency='INR')=>Number(n).toLocaleString('en-IN',{style:'currency',currency,minimumFractionDigits:2,maximumFractionDigits:2});
 const uid=p=>p+'-'+Math.random().toString(36).slice(2,8).toUpperCase();
+const localDay=date=>[date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-');
 const dAgo=d=>new Date(Date.now()-d*864e5).toISOString();
 const dt=s=>new Date(s).toLocaleString('en-IN',{day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'});
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
@@ -60,109 +61,210 @@ const seed=()=>{
  const audit=[{id:uid('AUD'),date:dAgo(2),actor:'Admin Officer',action:'ACCOUNT_REVIEW',detail:'Routine review of dormant accounts'},{id:uid('AUD'),date:dAgo(1),actor:'Priya Sharma',action:'LOGIN',detail:'Customer sign-in'}];
  return {users,accounts,txns,audit,loans:[],kyc:{}};};
 
-/* ---------- BACKEND CONNECTION (added) — start ---------- */
-const USE_BACKEND=false;                // frontend-only milestone work; backend integration will be added by the backend developer
-const API_URL='http://localhost:8080';
-let TOKEN=null,ROLE=null;
-const isUuid=s=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(s));
-const items=p=>Array.isArray(p)?p:(p&&p.content)||[];
+/* ---------- Backend connection ---------- */
+const MODE=new URLSearchParams(location.search).get('mode');
+const USE_BACKEND=MODE==='live'||(MODE!=='demo'&&['127.0.0.1','localhost','[::1]'].includes(location.hostname));
+const otherMode=new URL(location.href);
+otherMode.searchParams.set('mode',USE_BACKEND?'demo':'live');
+const liveState=()=>({users:[],accounts:[],txns:[],audit:[],loans:[],kyc:{}});
+let TOKEN=null;
 
-// one helper that talks to the backend
-async function api(path,method='GET',body){
+class ApiError extends Error {
+ constructor(message,status){super(message);this.status=status}
+}
+
+async function api(path,method='GET',body,idempotencyKey){
+ const headers={Accept:'application/json'};
+ if(body!==undefined)headers['Content-Type']='application/json';
+ if(TOKEN)headers.Authorization='Bearer '+TOKEN;
+ if(idempotencyKey)headers['Idempotency-Key']=idempotencyKey;
+
  let res;
- try{res=await fetch(API_URL+path,{method,headers:{'Content-Type':'application/json',...(TOKEN?{Authorization:'Bearer '+TOKEN}:{})},body:body?JSON.stringify(body):undefined})}
- catch(e){throw Error('Cannot reach the backend at '+API_URL+'. Is it running?')}
+ try{
+  res=await fetch(path,{method,headers,body:body===undefined?undefined:JSON.stringify(body)});
+ }catch{
+  throw new ApiError('Cannot reach the banking API. Check that Spring Boot is running.',0);
+ }
+
  const data=await res.json().catch(()=>null);
- if(!res.ok){
-  let msg=(data&&(data.message||data.error))||'';
-  if(data&&data.details)msg+=(msg?' — ':'')+Object.values(data.details).join(', ');
-  if(!msg)msg=res.status===401?'Session expired. Please sign in again.':res.status===403?'You are not allowed to do this.':'Request failed ('+res.status+')';
-  throw Error(msg)}
- return data}
+ if(res.ok&&data!==null)return data;
+ if(res.status===204)return null;
+ const detail=data?.details?Object.values(data.details).join(', '):'';
+ let message=data?.message||data?.error||({
+  401:'Sign-in failed or expired.',
+  403:'You do not have permission to do this.',
+  404:'This API is unavailable. Check that the local backend and demo sign-in are enabled.',
+  502:'The banking API is unavailable. Check that Spring Boot is running.'
+ }[res.status]||`The banking API returned an unexpected response (${res.status}).`);
+ if(detail)message+=' — '+detail;
+ throw new ApiError(message,res.ok?502:res.status);
+}
 
-// TEMPORARY dev login: the backend hands out a pass (token). Replace with Keycloak later.
-async function getToken(username,role,customerId){
- TOKEN=null;ROLE=null;
- const q=new URLSearchParams({username,role});if(customerId)q.set('customerId',customerId);
- const d=await api('/api/auth/token?'+q.toString(),'POST');
- TOKEN=d.token;ROLE=role}
+async function listAll(path){
+ const pageSize=100;
+ const pagePath=page=>`${path}${path.includes('?')?'&':'?'}page=${page}&size=${pageSize}`;
+ const first=await api(pagePath(0));
+ if(Array.isArray(first))return first;
+ let records=first.content;
+ for(let page=1;page<first.totalPages;page++){
+  records=records.concat((await api(pagePath(page))).content);
+ }
+ return records;
+}
 
-// some actions are staff-only in the backend (e.g. opening an account); borrow a teller pass, then give the user's pass back
-async function asStaff(fn){const k=[TOKEN,ROLE];await getToken('teller@fincore.bank','TELLER');try{return await fn()}finally{TOKEN=k[0];ROLE=k[1]}}
+function toCustomer(r){
+ return {id:r.id,customerId:r.id,name:r.fullName,email:r.email,phone:r.phoneNumber||'',
+  address:[r.addressLine1,r.addressLine2,r.city].filter(Boolean).join(', '),
+  role:'customer',status:r.kycStatus?.toLowerCase()||'pending',joined:r.createdAt};
+}
 
-// backend -> website shapes
-const toAcct=(r,userId,old)=>({id:r.id,no:r.accountNumber,userId,type:r.accountType==='CHECKING'?'Current':'Savings',
- nick:(old&&old.nick)||(r.accountType==='CHECKING'?'Current Account':'Savings Account'),
- balance:Number(r.balance),status:String(r.status||'ACTIVE').toLowerCase(),opened:r.createdAt});
-const toTxn=r=>{const w=String(r.transactionType).toUpperCase()==='WITHDRAWAL';const st=String(r.status).toUpperCase();
- const status=st==='COMPLETED'?'completed':(st==='FAILED'||st==='REJECTED')?'failed':'pending';
- return {id:r.id,date:r.timestamp,type:w?'withdrawal':'deposit',amount:Number(r.amount),
-  desc:(r.description||(w?'Cash withdrawal':'Cash deposit'))+(status==='failed'&&r.failureReason?' — '+r.failureReason:''),
-  from:w?r.accountId:null,to:w?null:r.accountId,status,note:''}};
-function upsertAcct(db,a){const i=db.accounts.findIndex(x=>x.id===a.id);if(i>=0)db.accounts[i]=a;else db.accounts.push(a)}
-function setTxns(db,accId,list){db.txns=db.txns.filter(t=>t.from!==accId&&t.to!==accId).concat(list);db.txns.sort((a,b)=>String(b.date).localeCompare(String(a.date)))}
-// remove the original made-up accounts/transactions (their ids are not real backend ids)
-function dropFake(db){const f=new Set(db.accounts.filter(a=>!isUuid(a.id)).map(a=>a.id));db.accounts=db.accounts.filter(a=>!f.has(a.id));db.txns=db.txns.filter(t=>!f.has(t.from)&&!f.has(t.to))}
+function toAcct(r){
+ const type=r.accountType==='CHECKING'?'Current':'Savings';
+ return {id:r.id,no:r.accountNumber,userId:r.customerId,type,nick:type+' Account',
+  balance:Number(r.balance),currency:r.currency,status:r.status.toLowerCase(),opened:r.createdAt};
+}
 
-// make sure this website user exists as a real customer in the backend, then switch to their own pass
-async function linkBackend(u){
- if(u.role==='admin'){await getToken('admin@fincore.bank','ADMIN');return}
- await getToken('teller@fincore.bank','TELLER');
- let c=items(await api('/api/customers?size=200')).find(x=>String(x.email).toLowerCase()===u.email.toLowerCase());
- if(!c){const p=u.name.trim().split(/\s+/);
-  c=await api('/api/customers','POST',{firstName:p[0],lastName:p.slice(1).join(' ')||'-',email:u.email,phoneNumber:u.phone||'0000000000'})}
- u.customerId=c.id;
- await getToken(u.email,'CUSTOMER',c.id)}
+function toTxn(r,currency){
+ const type={DEPOSIT:'deposit',WITHDRAWAL:'withdrawal',TRANSFER:'transfer'}[r.transactionType];
+ const debit=type==='withdrawal'||(type==='transfer'&&Number(r.resultingBalance)<=Number(r.previousBalance));
+ const status={COMPLETED:'completed',FAILED:'failed',REJECTED:'failed'}[r.status]||'pending';
+ return {id:r.id,reference:r.referenceId,date:r.timestamp,type,currency,amount:Number(r.amount),
+  desc:r.description||typeLabel[type],from:debit?r.accountId:null,to:debit?null:r.accountId,
+  status,note:'',failureReason:r.failureReason};
+}
 
-// load this customer's accounts + transactions
-async function loadMine(db,u){
- for(const r of items(await api('/api/customers/'+u.customerId+'/accounts'))){
-  upsertAcct(db,toAcct(r,u.id,db.accounts.find(x=>x.id===r.id)));
-  setTxns(db,r.id,items(await api('/api/accounts/'+r.id+'/transactions?size=200')).map(toTxn))}}
+async function accountLedger(accounts){
+ const logs=await Promise.all(accounts.map(async account=>
+  (await listAll('/api/accounts/'+account.id+'/transactions')).map(row=>toTxn(row,account.currency))));
+ return logs.flat().sort((a,b)=>b.date.localeCompare(a.date));
+}
 
-// load everything an admin screen needs
-async function refreshAdminData(db){
- const byCust={};
- for(const c of items(await api('/api/customers?size=200'))){
-  let u=db.users.find(x=>x.customerId===c.id||String(x.email).toLowerCase()===String(c.email).toLowerCase());
-  if(!u){u={id:'c-'+c.id,name:c.fullName||(c.firstName+' '+c.lastName),email:c.email,password:null,phone:c.phoneNumber||'',
-   address:[c.addressLine1,c.city].filter(Boolean).join(', '),role:'customer',status:'active',joined:c.createdAt};db.users.push(u)}
-  u.customerId=c.id;byCust[c.id]=u}
- const accs=items(await api('/api/accounts?size=200'));
- for(const r of accs){const u=byCust[r.customerId];upsertAcct(db,toAcct(r,u?u.id:null,db.accounts.find(x=>x.id===r.id)))}
- for(const r of accs.slice(0,30))setTxns(db,r.id,items(await api('/api/accounts/'+r.id+'/transactions?size=100')).map(toTxn));
- db.audit=items(await api('/api/audit-logs?size=100')).map(a=>({id:a.id,date:a.timestamp,actor:a.actor,action:a.action,detail:[a.resourceType,a.outcome].filter(Boolean).join(' · ')}))}
+async function loadBanking(u){
+ if(u.role==='admin'){
+  const [customers,accounts,audit]=await Promise.all([listAll('/api/customers'),listAll('/api/accounts'),listAll('/api/audit-logs')]);
+  const mapped=accounts.map(toAcct);
+  const txns=await accountLedger(mapped);
+  return {users:[u,...customers.map(toCustomer)],accounts:mapped,txns,
+   audit:audit.map(a=>({id:a.id,date:a.timestamp,actor:a.actor,action:a.action,detail:[a.resourceType,a.outcome].filter(Boolean).join(' · ')}))};
+ }else{
+  const accounts=(await api('/api/customers/'+u.customerId+'/accounts')).map(toAcct);
+  const txns=await accountLedger(accounts);
+  return {users:[u],accounts,txns};
+ }
+}
 
-// the real versions of the website actions (they replace the fake ones)
-function makeBackendSvc({db,commit,fake}){
- const money=async(u,id,amt,note,kind)=>{
-  const a=db.accounts.find(x=>x.id===id);if(!a)throw Error('Account not found.');
-  const r=await api('/api/accounts/'+id+'/transactions/'+kind,'POST',{amount:amt,description:note||(kind==='deposit'?'Cash deposit':'Cash withdrawal'),referenceId:'WEB-'+Date.now()+'-'+Math.random().toString(36).slice(2,6)});
-  a.balance=Number(r.resultingBalance);
-  const t={id:r.id,date:r.timestamp,type:kind==='deposit'?'deposit':'withdrawal',amount:Number(r.amount),desc:r.description||(kind==='deposit'?'Cash deposit':'Cash withdrawal'),
-   from:kind==='deposit'?null:id,to:kind==='deposit'?id:null,status:'completed',note};
-  db.txns.unshift(t);commit();return t};
+const pendingMoney=new Map();
+
+async function submitMoney(u,path,body){
+ const session=TOKEN;
+ const operation=JSON.stringify([u.id,path,body]);
+ const digest=crypto.subtle&&await crypto.subtle.digest('SHA-256',new TextEncoder().encode(operation));
+ if(TOKEN!==session)throw new ApiError('Sign-in changed. Please sign in again.',401);
+ const storageKey=digest?'fincore-pending-'+Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join(''):null;
+ let key=pendingMoney.get(operation);
+ if(storageKey){try{key=sessionStorage.getItem(storageKey)||key}catch{}}
+ if(!key){
+  key='WEB-'+Array.from(crypto.getRandomValues(new Uint32Array(4)),b=>b.toString(16).padStart(8,'0')).join('');
+  pendingMoney.set(operation,key);
+  if(storageKey){try{sessionStorage.setItem(storageKey,key)}catch{}}
+ }
+ const clear=()=>{
+  pendingMoney.delete(operation);
+  if(storageKey){try{sessionStorage.removeItem(storageKey)}catch{}}
+ };
+ try{
+  const result=await api(path,'POST',{...body,referenceId:key},key);
+  clear();
+  return result;
+ }catch(error){
+  if(error.status>=400&&error.status<500&&![401,408,429].includes(error.status))clear();
+  throw error;
+ }
+}
+
+function makeBackendSvc({db,commit,toast}){
+ async function refresh(u){
+  const session=TOKEN;
+  const snapshot=await loadBanking(u);
+  if(TOKEN!==session)return;
+  Object.assign(db,snapshot);
+  commit();
+ }
+
+ function applyTransaction(r,account){
+  account.balance=Number(r.resultingBalance);
+  const txn=toTxn(r,account.currency);
+  db.txns=[txn,...db.txns.filter(item=>item.id!==txn.id)];
+  commit();
+  return txn;
+ }
+
+ async function reloadAfterWrite(u){
+  try{await refresh(u)}
+  catch{toast('Transaction posted. Use Refresh to reload balances and history.','err')}
+ }
+
+ async function money(u,id,amount,note,kind){
+  const session=TOKEN;
+  const account=db.accounts.find(a=>a.id===id);
+  const r=await submitMoney(u,`/api/accounts/${id}/transactions/${kind}`,{amount,description:note||(kind==='deposit'?'Cash deposit':'Cash withdrawal')});
+  if(TOKEN!==session)return toTxn(r,account.currency);
+  const txn=applyTransaction(r,account);
+  await reloadAfterWrite(u);
+  return txn;
+ }
+
  return {
-  async login(email,pw,portal){const u=await fake.login(email,pw,portal);   // password check is still local until Keycloak
-   await linkBackend(u);dropFake(db);
-   if(u.role==='admin')await refreshAdminData(db);else await loadMine(db,u);
-   commit();return u},
-  async register(f){const u=await fake.register(f);await linkBackend(u);dropFake(db);commit();return u},
-  async openAccount(u,type,nick){
-   if(db.accounts.filter(a=>a.userId===u.id).length>=5)throw Error('Maximum of 5 accounts reached.');
-   const r=await asStaff(()=>api('/api/accounts','POST',{customerId:u.customerId,accountType:type==='Current'?'CHECKING':'SAVINGS',currency:'INR',initialBalance:0}));
-   const a=toAcct(r,u.id,{nick:nick||type+' Account'});upsertAcct(db,a);commit();return a},
-  deposit:(u,id,amt,note)=>money(u,id,amt,note,'deposit'),
-  withdraw:(u,id,amt,note)=>money(u,id,amt,note,'withdraw'),
-  async transfer(){throw Error('Transfer is not available yet: the backend transfer API is still being built.')},
-  async setStatus(admin,kind,id,status){
-   if(kind==='account'&&isUuid(id)){
-    await api('/api/accounts/'+id+'/status','PATCH',{status:status==='frozen'?'FROZEN':'ACTIVE',reason:'Changed from admin console'});
-    const a=db.accounts.find(x=>x.id===id);if(a)a.status=status;commit();return}
-   return fake.setStatus(admin,kind,id,status)},          // customer suspend/reactivate is still local only
-  async refreshAdmin(){if(ROLE!=='ADMIN')return;try{await refreshAdminData(db);commit()}catch(e){console.warn('Admin refresh failed:',e.message)}}
- }}
-/* ---------- BACKEND CONNECTION (added) — end ---------- */
+  async login(email,password,portal){
+   const session=await api('/api/auth/demo-login','POST',{email:email.trim().toLowerCase(),password});
+   const role=session.role?.toLowerCase();
+   if(role!==portal)throw new Error(role==='admin'?'Use the Admin portal.':'Use the Customer portal.');
+   if(!session.token||(!session.customerId&&role==='customer'))throw new Error('Sign-in did not return a complete session.');
+   TOKEN=session.token;
+   try{
+    const user=role==='admin'
+     ?{id:session.username,name:'Admin Officer',email:session.username,role}
+     :toCustomer(await api('/api/customers/'+session.customerId));
+    await refresh(user);
+    return user;
+   }catch(error){TOKEN=null;throw error}
+  },
+  refresh,
+  deposit:(u,id,amount,note)=>money(u,id,amount,note,'deposit'),
+  withdraw:(u,id,amount,note)=>money(u,id,amount,note,'withdraw'),
+  async transfer(u,id,number,amount,note){
+   const session=TOKEN;
+   const source=db.accounts.find(a=>a.id===id);
+   const r=await submitMoney(u,`/api/accounts/${id}/transactions/transfer`,{
+    targetAccountNumber:number.trim().toUpperCase(),amount,description:note||'Fund transfer'
+   });
+   if(TOKEN!==session)return toTxn(r,source.currency);
+   const debit=applyTransaction(r,source);
+   const target=db.accounts.find(a=>a.id===r.targetAccountId);
+   if(target){target.balance=Number(r.targetResultingBalance);commit()}
+   await reloadAfterWrite(u);
+   return {...debit,to:r.targetAccountId,toAccountNumber:r.targetAccountNumber};
+  },
+  async setStatus(u,kind,id,status){
+   const updated=await api('/api/accounts/'+id+'/status','PATCH',{status:status.toUpperCase(),reason:'Changed from admin console'});
+   db.accounts=db.accounts.map(a=>a.id===updated.id?toAcct(updated):a);
+   commit();
+  },
+  async statement(account,from,to){
+   const dateQuery={
+    startDate:new Date(from+'T00:00:00').toISOString(),
+    endDate:new Date(to+'T23:59:59').toISOString().replace('.000Z','.999999Z')
+   };
+   const size=100;
+   const request=page=>api('/api/accounts/'+account.id+'/statement?'+new URLSearchParams({...dateQuery,size,page}));
+   const first=await request(0);
+   let transactions=first.transactions;
+   const totalPages=Math.ceil(first.transactionCount/size);
+   for(let page=1;page<totalPages;page++)transactions=transactions.concat((await request(page)).transactions);
+   return {...first,transactions:transactions.map(t=>toTxn(t,account.currency))};
+  }
+ };
+}
 
 function buildEmiSchedule(loan){const principal=Number(loan.amount)||0,rate=(Number(loan.rate)||0)/1200,months=Number(loan.tenure)||0,emi=emiFor(principal,Number(loan.rate)||0,months);let balance=principal;const start=new Date(loan.disbursedAt||loan.createdAt||Date.now());return Array.from({length:months},(_,i)=>{const interest=balance*rate;let principalPart=Math.min(balance,emi-interest);if(i===months-1)principalPart=balance;const total=principalPart+interest;balance=Math.max(0,balance-principalPart);const due=new Date(start.getFullYear(),start.getMonth()+i+1,start.getDate());return {number:i+1,dueDate:due.toISOString(),openingBalance:balance+principalPart,principal:principalPart,interest,emi:total,closingBalance:balance}})}
 const Ctx=createContext();const useApp=()=>useContext(Ctx);
@@ -181,11 +283,17 @@ const Table=({cols,rows,onRow,empty='No records found.'})=><div className="overf
 const signed=(t,ids)=>(ids.has(t.to)?t.amount:0)-(ids.has(t.from)?t.amount:0);
 const acctName=(db,id)=>{const a=db.accounts.find(x=>x.id===id);return a?`${a.nick||a.type} ••${a.no.slice(-4)}`:'External'};
 const typeLabel={deposit:'Deposit',withdrawal:'Withdrawal',transfer:'Transfer'};
-const SimBanner=()=><div className="bg-amber-400 px-3 py-1.5 text-center text-xs font-semibold text-navy-950">SIMULATION ONLY</div>;
+function byCurrency(rows,field){
+ const sums={};
+ for(const row of rows){const currency=row.currency||'INR';sums[currency]=(sums[currency]||0)+row[field]}
+ return Object.entries(sums).map(([currency,total])=>fmt(total,currency)).join(' · ')||fmt(0);
+}
+const amountLabel=account=>account?.currency&&account.currency!=='INR'?'Amount ('+account.currency+')':'Amount (₹)';
+const SimBanner=()=><div className="bg-amber-400 px-3 py-1.5 text-center text-xs font-semibold text-navy-950">{USE_BACKEND?'LOCAL BANKING BACKEND · TEST DATA ONLY':'OFFLINE DEMO · SIMULATION ONLY'} <a href={otherMode.href} className="ml-2 underline">{USE_BACKEND?'Use offline demo':'Connect to backend'}</a></div>;
 
 /* ---------- App ---------- */
 function App(){
- const dbRef=useRef(seed());const [,tick]=useState(0);const db=dbRef.current;const commit=()=>tick(n=>n+1);
+ const [db]=useState(USE_BACKEND?liveState:seed);const [,tick]=useState(0);const commit=()=>tick(n=>n+1);
  const [user,setUser]=useState(null);const [page,setPage]=useState('');const [toasts,setToasts]=useState([]);
  const [dark,setDark]=useState(window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches);
  useEffect(()=>{document.documentElement.classList.toggle('dark',dark)},[dark]);
@@ -208,13 +316,13 @@ function App(){
   async saveKyc(u,files){const previous=db.kyc[u.id]||{};db.kyc[u.id]={...previous,...files,applicationId:previous.applicationId||uid('KYC'),status:files.panFile&&files.addressFile&&files.otpVerified==='yes'?'submitted':(previous.status||'draft'),reviewNote:'',updatedAt:new Date().toISOString()};log(u,'KYC_DOCUMENTS_UPDATED','KYC documents submitted (demo)');commit()},
   async viewKycDoc(admin,userId,label,name){log(admin,'KYC_DOCUMENT_VIEWED',label+' · '+name+' · '+userId);commit()},
   async reviewKyc(admin,userId,status,note){const k=db.kyc[userId];if(!k)throw Error('KYC application not found.');k.status=status;k.reviewNote=note||'';k.reviewedAt=new Date().toISOString();log(admin,'KYC_'+status.toUpperCase(),userId);commit();return k}};
- const svc=USE_BACKEND?{...fake,...makeBackendSvc({db,commit,fake})}:fake;
+ const svc=USE_BACKEND?makeBackendSvc({db,commit,toast}):fake;
  const go=p=>setPage(p);
  const signIn=u=>{setUser(u);setPage(u.role==='admin'?'a-overview':'dashboard')};
  const ctx={db,user:cur,svc,toast,go,page,dark};
  return <Ctx.Provider value={ctx}>
   <SimBanner/>
-  {!cur?<Auth onAuth={signIn}/>:<Shell dark={dark} setDark={setDark} onLogout={()=>{log(cur,'LOGOUT','Signed out');TOKEN=null;ROLE=null;setUser(null)}}/>}
+  {!cur?<Auth onAuth={signIn}/>:<Shell dark={dark} setDark={setDark} onLogout={()=>{if(USE_BACKEND)Object.assign(db,liveState());else log(cur,'LOGOUT','Signed out');TOKEN=null;setUser(null)}}/>}
   <div className="fixed bottom-4 right-4 z-[60] space-y-2">{toasts.map(t=><div key={t.id} className={cx('max-w-xs rounded-lg px-4 py-3 text-sm text-white shadow-lg',t.kind==='ok'?'bg-emerald-600':'bg-red-600')}>{t.msg}</div>)}</div>
  </Ctx.Provider>}
 
@@ -240,15 +348,17 @@ function Auth({onAuth}){
     {srv&&<p className="rounded-lg bg-red-50 p-2 text-sm text-red-700 dark:bg-red-900/30 dark:text-red-300">{srv}</p>}
     <Btn busy={busy} className="w-full">{mode==='login'?'Sign in':'Create account'}</Btn>
    </form>
-   {portal==='customer'&&<p className="mt-4 text-center text-sm text-slate-500">{mode==='login'?'New here? ':'Have an account? '}<button className="font-medium text-navy-600 underline dark:text-blue-300" onClick={()=>{setMode(mode==='login'?'register':'login');setErr({});setSrv('')}}>{mode==='login'?'Register':'Sign in'}</button></p>}
-   <div className="mt-4 rounded-lg bg-slate-50 p-3 text-xs text-slate-600 dark:bg-navy-950 dark:text-slate-400"><b>Demo logins</b><br/>Customer: demo@fincore.test / Demo@1234<br/>Admin: admin@fincore.test / Admin@1234</div>
+   {!USE_BACKEND&&portal==='customer'&&<p className="mt-4 text-center text-sm text-slate-500">{mode==='login'?'New here? ':'Have an account? '}<button className="font-medium text-navy-600 underline dark:text-blue-300" onClick={()=>{setMode(mode==='login'?'register':'login');setErr({});setSrv('')}}>{mode==='login'?'Register':'Sign in'}</button></p>}
+   <div className="mt-4 rounded-lg bg-slate-50 p-3 text-xs text-slate-600 dark:bg-navy-950 dark:text-slate-400"><b>{USE_BACKEND?'Local demo logins':'Offline demo logins'}</b><br/>Customer: demo@fincore.test / Demo@1234<br/>Admin: admin@fincore.test / Admin@1234</div>
   </div></div>}
 
 /* ---------- Shell ---------- */
 const CUST=[['dashboard','Dashboard','home'],['accounts','My Accounts','wallet'],['money','Deposit / Withdraw','down'],['transfer','Transfer','swap'],['payments','Payments & Transfers','swap'],['history','Transactions','list'],['statements','Statements','file'],['loans','Loans & EMI','bank'],['kyc','KYC Verification','file'],['profile','Profile','user']];
 const ADM=[['a-overview','Overview','grid'],['a-customers','Customers','users'],['a-accounts','Accounts','wallet'],['a-txns','Transactions','list'],['a-payments','Payment Operations','swap'],['a-loans','Loan Applications','file'],['a-kyc','KYC Verification','file'],['a-audit','Audit Logs','act']];
 function Shell({dark,setDark,onLogout}){
- const {user,page,go}=useApp();const [open,setOpen]=useState(false);const nav=user.role==='admin'?ADM:CUST;
+ const {user,page,go,svc,toast}=useApp();const [open,setOpen]=useState(false);const [refreshing,setRefreshing]=useState(false);
+ const nav=(user.role==='admin'?ADM:CUST).filter(([key])=>!USE_BACKEND||!['payments','loans','a-payments','a-loans'].includes(key));
+ const refresh=async()=>{setRefreshing(true);try{await svc.refresh(user)}catch(e){toast(e.message,'err')}finally{setRefreshing(false)}};
  const Page={dashboard:Dashboard,accounts:Accounts,money:Money,transfer:Transfer,payments:CustomerPayments,history:History,statements:Statements,loans:Loans,kyc:KYC,profile:Profile,'a-overview':AOverview,'a-customers':ACustomers,'a-accounts':AAccounts,'a-txns':ATxns,'a-payments':AdminPayments,'a-loans':ALoans,'a-kyc':AKYC,'a-audit':AAudit}[page]||Dashboard;
  return <div className="flex min-h-[calc(100vh-30px)]">
   {open&&<div className="fixed inset-0 z-30 bg-black/40 lg:hidden" onClick={()=>setOpen(false)}/>}
@@ -261,89 +371,103 @@ function Shell({dark,setDark,onLogout}){
   <div className="min-w-0 flex-1">
        <header className="sticky top-0 z-20 flex items-center justify-between border-b border-slate-200 bg-white/90 px-4 py-3 backdrop-blur dark:border-slate-700/60 dark:bg-navy-900/90">
     <button className="lg:hidden" onClick={()=>setOpen(true)} aria-label="Menu"><Ic n="menu" c="w-6 h-6"/></button><span className="hidden text-sm text-slate-500 lg:block">Welcome back, {user.name}</span>
-    <div className="flex items-center gap-2"><Btn v="gho" onClick={()=>setDark(!dark)} aria-label="Toggle theme"><Ic n={dark?'sun':'moon'}/></Btn><span className="grid h-9 w-9 place-items-center rounded-full bg-navy-700 text-sm font-semibold text-white">{user.name[0]}</span></div>
+    <div className="flex items-center gap-2">{USE_BACKEND&&<Btn v="out" busy={refreshing} onClick={refresh}>Refresh</Btn>}<Btn v="gho" onClick={()=>setDark(!dark)} aria-label="Toggle theme"><Ic n={dark?'sun':'moon'}/></Btn><span className="grid h-9 w-9 place-items-center rounded-full bg-navy-700 text-sm font-semibold text-white">{user.name[0]}</span></div>
    </header>
    <main className="mx-auto max-w-6xl p-4 md:p-6"><Page/></main>
   </div></div>}
 
 /* ---------- Customer hooks ---------- */
 const useMine=()=>{const {db,user}=useApp();const accts=db.accounts.filter(a=>a.userId===user.id);const ids=new Set(accts.map(a=>a.id));const txns=db.txns.filter(t=>ids.has(t.from)||ids.has(t.to));return {accts,ids,txns}};
-const TxItem=({t,ids,onClick})=>{const {db}=useApp();const s=signed(t,ids);return <button onClick={onClick} className="flex w-full items-center justify-between gap-3 border-b border-slate-100 py-3 text-left last:border-0 dark:border-slate-800"><div className="flex items-center gap-3"><span className={cx('grid h-9 w-9 place-items-center rounded-full',s>=0?'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40':'bg-red-100 text-red-700 dark:bg-red-900/40')}><Ic n={s>=0?'down':'up'}/></span><div><div className="text-sm font-medium">{t.desc}</div><div className="text-xs text-slate-500">{dt(t.date)} · {acctName(db,ids.has(t.from)?t.from:t.to)}</div></div></div><div className="text-right"><div className={cx('text-sm font-semibold',t.status==='failed'?'text-slate-400 line-through':s>=0?'text-emerald-600':'text-red-600')}>{s>=0?'+':'−'}{fmt(Math.abs(s||t.amount))}</div><Badge s={t.status}/></div></button>};
+const TxItem=({t,ids,onClick})=>{const {db}=useApp();const s=signed(t,ids);return <button onClick={onClick} className="flex w-full items-center justify-between gap-3 border-b border-slate-100 py-3 text-left last:border-0 dark:border-slate-800"><div className="flex items-center gap-3"><span className={cx('grid h-9 w-9 place-items-center rounded-full',s>=0?'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40':'bg-red-100 text-red-700 dark:bg-red-900/40')}><Ic n={s>=0?'down':'up'}/></span><div><div className="text-sm font-medium">{t.desc}</div><div className="text-xs text-slate-500">{dt(t.date)} · {acctName(db,ids.has(t.from)?t.from:t.to)}</div></div></div><div className="text-right"><div className={cx('text-sm font-semibold',t.status==='failed'?'text-slate-400 line-through':s>=0?'text-emerald-600':'text-red-600')}>{s>0?'+':s<0?'−':''}{fmt(Math.abs(s||t.amount),t.currency)}</div><Badge s={t.status}/></div></button>};
 
 /* ---------- Dashboard ---------- */
 function Dashboard(){
- const {go,user}=useApp();const {accts,ids,txns}=useMine();const [sel,setSel]=useState(null);
- const total=accts.reduce((s,a)=>s+a.balance,0);const ok=txns.filter(t=>t.status==='completed');
+ const {go,user}=useApp();const mine=useMine();const [sel,setSel]=useState(null);const [selection,setSelection]=useState('');
+ const currencies=[...new Set(mine.accts.map(a=>a.currency||'INR'))];
+ const currency=currencies.includes(selection)?selection:currencies[0]||'INR';
+ const accts=mine.accts.filter(a=>(a.currency||'INR')===currency);
+ const ids=new Set(accts.map(a=>a.id));
+ const txns=mine.txns.filter(t=>(t.currency||'INR')===currency);
+ const total=accts.reduce((sum,a)=>sum+a.balance,0);
+ const completed=txns.filter(t=>t.status==='completed');
+ const incoming=new Set(completed.filter(t=>t.type==='transfer'&&ids.has(t.to)&&t.reference?.endsWith('-CREDIT'))
+  .map(t=>t.reference.slice(0,-7)));
+ const internal=new Set(completed.filter(t=>t.type==='transfer'&&ids.has(t.from)&&t.reference?.endsWith('-DEBIT'))
+  .map(t=>t.reference.slice(0,-6)).filter(reference=>incoming.has(reference)));
+ const ok=completed.filter(t=>!internal.has(t.reference?.replace(/-DEBIT$|-CREDIT$/,'')));
  const now=new Date();const key=d=>{const x=new Date(d);return x.getFullYear()+'-'+x.getMonth()};
  const months=[...Array(6)].map((_,i)=>{const d=new Date(now.getFullYear(),now.getMonth()-5+i,1);return {k:d.getFullYear()+'-'+d.getMonth(),m:d.toLocaleString('en',{month:'short'}),Income:0,Expenses:0}});
  ok.forEach(t=>{const r=months.find(m=>m.k===key(t.date));if(!r)return;const s=signed(t,ids);if(s>0)r.Income+=s;else r.Expenses-=s});
  const cur=months[5];
- return <><Title t={`Hello, ${user.name.split(' ')[0]}`} sub="Here's your financial overview"/>
+ return <><Title t={`Hello, ${user.name.split(' ')[0]}`} sub="Here's your financial overview">{currencies.length>1&&<Field label="Currency"><select className={inp} value={currency} onChange={e=>setSelection(e.target.value)}>{currencies.map(c=><option key={c}>{c}</option>)}</select></Field>}</Title>
   <div className="grid gap-4 sm:grid-cols-3">
-   <Card className="bg-gradient-to-br from-navy-700 to-navy-900 text-white sm:col-span-1"><div className="text-sm text-blue-200">Total balance</div><div className="mt-1 text-3xl font-bold">{fmt(total)}</div><div className="mt-2 text-xs text-blue-200">{accts.length} account(s)</div></Card>
-   <Card><div className="text-sm text-slate-500">Income this month</div><div className="mt-1 text-2xl font-semibold text-emerald-600">{fmt(cur.Income)}</div></Card>
-   <Card><div className="text-sm text-slate-500">Expenses this month</div><div className="mt-1 text-2xl font-semibold text-red-600">{fmt(cur.Expenses)}</div></Card></div>
-  <div className="mt-4 flex flex-wrap gap-2">{[['money','Deposit','down'],['money','Withdraw','up'],['transfer','Transfer','swap'],['accounts','New account','plus'],['statements','Statement','file']].map(([p,l,i])=><Btn key={l} v="out" onClick={()=>go(p)}><Ic n={i}/>{l}</Btn>)}</div>
+   <Card className="bg-gradient-to-br from-navy-700 to-navy-900 text-white sm:col-span-1"><div className="text-sm text-blue-200">Total balance</div><div className="mt-1 text-3xl font-bold">{fmt(total,currency)}</div><div className="mt-2 text-xs text-blue-200">{accts.length} account(s)</div></Card>
+   <Card><div className="text-sm text-slate-500">Income this month</div><div className="mt-1 text-2xl font-semibold text-emerald-600">{fmt(cur.Income,currency)}</div></Card>
+   <Card><div className="text-sm text-slate-500">Expenses this month</div><div className="mt-1 text-2xl font-semibold text-red-600">{fmt(cur.Expenses,currency)}</div></Card></div>
+  <div className="mt-4 flex flex-wrap gap-2">{[['money','Deposit','down'],['money','Withdraw','up'],['transfer','Transfer','swap'],['accounts','New account','plus'],['statements','Statement','file']].filter(([p])=>!USE_BACKEND||p!=='accounts').map(([p,l,i])=><Btn key={l} v="out" onClick={()=>go(p)}><Ic n={i}/>{l}</Btn>)}</div>
   <div className="mt-4 grid gap-4 lg:grid-cols-5">
-   <Card className="lg:col-span-3"><h2 className="mb-3 font-semibold">Income vs expenses</h2><div className="h-64"><RC.ResponsiveContainer><RC.BarChart data={months}><RC.CartesianGrid strokeDasharray="3 3" stroke="#94a3b855"/><RC.XAxis dataKey="m" stroke="#94a3b8" fontSize={12}/><RC.YAxis stroke="#94a3b8" fontSize={12} tickFormatter={v=>v/1000+'k'}/><RC.Tooltip formatter={v=>fmt(v)} contentStyle={{borderRadius:8}}/><RC.Legend/><RC.Bar dataKey="Income" fill="#2d5fb8" radius={[4,4,0,0]}/><RC.Bar dataKey="Expenses" fill="#f59e0b" radius={[4,4,0,0]}/></RC.BarChart></RC.ResponsiveContainer></div></Card>
+   <Card className="lg:col-span-3"><h2 className="mb-3 font-semibold">Income vs expenses</h2><div className="h-64"><RC.ResponsiveContainer><RC.BarChart data={months}><RC.CartesianGrid strokeDasharray="3 3" stroke="#94a3b855"/><RC.XAxis dataKey="m" stroke="#94a3b8" fontSize={12}/><RC.YAxis stroke="#94a3b8" fontSize={12} tickFormatter={v=>v/1000+'k'}/><RC.Tooltip formatter={v=>fmt(v,currency)} contentStyle={{borderRadius:8}}/><RC.Legend/><RC.Bar dataKey="Income" fill="#2d5fb8" radius={[4,4,0,0]}/><RC.Bar dataKey="Expenses" fill="#f59e0b" radius={[4,4,0,0]}/></RC.BarChart></RC.ResponsiveContainer></div></Card>
    <Card className="lg:col-span-2"><div className="mb-1 flex justify-between"><h2 className="font-semibold">Recent transactions</h2><button className="text-xs text-navy-600 dark:text-blue-300" onClick={()=>go('history')}>View all</button></div>{txns.slice(0,5).map(t=><TxItem key={t.id} t={t} ids={ids} onClick={()=>setSel(t)}/>)}{!txns.length&&<p className="py-6 text-center text-sm text-slate-500">No transactions yet.</p>}</Card></div>
   {sel&&<TxDetail t={sel} onClose={()=>setSel(null)}/>}</>}
 
 function TxDetail({t,onClose,title='Transaction details'}){
- const {db}=useApp();const rows=[['Reference',t.id],['Type',typeLabel[t.type]],['Amount',fmt(t.amount)],['Status',<Badge s={t.status}/>],['Date',dt(t.date)],['From',t.from?acctName(db,t.from):'—'],['To',t.to?acctName(db,t.to):'—'],['Description',t.desc]];
+ const {db}=useApp();
+ const to=db.accounts.some(a=>a.id===t.to)?acctName(db,t.to):t.toAccountNumber||'—';
+ const rows=[['Reference',t.reference||t.id],['Type',typeLabel[t.type]],['Amount',fmt(t.amount,t.currency)],['Status',<Badge s={t.status}/>],['Date',dt(t.date)],['From',t.from?acctName(db,t.from):'—'],['To',to],['Description',t.desc]];
+ if(t.failureReason)rows.push(['Failure reason',t.failureReason]);
  return <Modal title={title} onClose={onClose}><dl className="space-y-2 text-sm">{rows.map(([k,v])=><div key={k} className="flex justify-between gap-4 border-b border-slate-100 pb-2 dark:border-slate-800"><dt className="text-slate-500">{k}</dt><dd className="text-right font-medium">{v}</dd></div>)}</dl><Btn className="mt-4 w-full" onClick={onClose}>Close</Btn></Modal>}
 
 /* ---------- Accounts ---------- */
 function Accounts(){
  const {user,svc,toast,db}=useApp();const {accts,ids}=useMine();const [show,setShow]=useState(false);const [det,setDet]=useState(null);const [type,setType]=useState('Savings');const [nick,setNick]=useState('');const [busy,setBusy]=useState(false);
  const create=async()=>{setBusy(true);try{const a=await svc.openAccount(user,type,nick.trim());toast('Account created: '+a.no);setShow(false);setNick('')}catch(e){toast(e.message,'err')}setBusy(false)};
- return <><Title t="My Accounts" sub="Manage your accounts"><Btn onClick={()=>setShow(true)}><Ic n="plus"/>New account</Btn></Title>
-  <div className="grid gap-4 md:grid-cols-2">{accts.map(a=><Card key={a.id}><div className="flex justify-between"><div><div className="font-semibold">{a.nick}</div><div className="text-xs text-slate-500">{a.type} · {a.no}</div></div><Badge s={a.status}/></div><div className="mt-4 text-2xl font-bold text-navy-700 dark:text-blue-300">{fmt(a.balance)}</div><Btn v="out" className="mt-4" onClick={()=>setDet(a)}>View details</Btn></Card>)}</div>
+ return <><Title t="My Accounts" sub={USE_BACKEND?"Your accounts and balances from the backend":"Manage your accounts"}>{!USE_BACKEND&&<Btn onClick={()=>setShow(true)}><Ic n="plus"/>New account</Btn>}</Title>
+  <div className="grid gap-4 md:grid-cols-2">{accts.map(a=><Card key={a.id}><div className="flex justify-between"><div><div className="font-semibold">{a.nick}</div><div className="text-xs text-slate-500">{a.type} · {a.no}</div></div><Badge s={a.status}/></div><div className="mt-4 text-2xl font-bold text-navy-700 dark:text-blue-300">{fmt(a.balance,a.currency)}</div><Btn v="out" className="mt-4" onClick={()=>setDet(a)}>View details</Btn></Card>)}</div>
   {show&&<Modal title="Open new account" onClose={()=>setShow(false)}><div className="space-y-3"><Field label="Account type"><select className={inp} value={type} onChange={e=>setType(e.target.value)}><option>Savings</option><option>Current</option></select></Field><Field label="Nickname (optional)"><input className={inp} maxLength={30} value={nick} onChange={e=>setNick(e.target.value)}/></Field><Btn busy={busy} className="w-full" onClick={create}>Create account</Btn></div></Modal>}
-  {det&&<Modal title="Account details" onClose={()=>setDet(null)}><dl className="space-y-2 text-sm">{[['Name',det.nick],['Account no.',det.no],['Type',det.type],['Balance',fmt(det.balance)],['Status',<Badge s={det.status}/>],['Opened',dt(det.opened)],['Transactions',db.txns.filter(t=>t.from===det.id||t.to===det.id).length]].map(([k,v])=><div key={k} className="flex justify-between border-b border-slate-100 pb-2 dark:border-slate-800"><dt className="text-slate-500">{k}</dt><dd className="font-medium">{v}</dd></div>)}</dl></Modal>}</>}
+  {det&&<Modal title="Account details" onClose={()=>setDet(null)}><dl className="space-y-2 text-sm">{[['Name',det.nick],['Account no.',det.no],['Type',det.type],['Balance',fmt(det.balance,det.currency)],['Status',<Badge s={det.status}/>],['Opened',dt(det.opened)],['Transactions',db.txns.filter(t=>t.from===det.id||t.to===det.id).length]].map(([k,v])=><div key={k} className="flex justify-between border-b border-slate-100 pb-2 dark:border-slate-800"><dt className="text-slate-500">{k}</dt><dd className="font-medium">{v}</dd></div>)}</dl></Modal>}</>}
 
 /* ---------- Deposit / Withdraw ---------- */
 function Money(){
  const {user,svc,toast}=useApp();const {accts}=useMine();const [mode,setMode]=useState('deposit');const [acct,setAcct]=useState(accts[0]?.id||'');const [amt,setAmt]=useState('');const [note,setNote]=useState('');const [err,setErr]=useState('');
  const [confirm,setConfirm]=useState(false);const [busy,setBusy]=useState(false);const [res,setRes]=useState(null);
  const a=accts.find(x=>x.id===acct);const n=parseFloat(amt);
- const check=()=>{let e='';if(!a)e='Select an account.';else if(a.status!=='active')e='This account is not active.';else if(!amt||isNaN(n)||n<=0)e='Enter an amount greater than zero.';else if(!/^\d+(\.\d{1,2})?$/.test(amt))e='Use at most 2 decimal places.';else if(mode==='deposit'&&n>500000)e='Demo deposit limit is ₹5,00,000.';else if(mode==='withdraw'&&n>a.balance)e='Insufficient balance. Available: '+fmt(a.balance);setErr(e);if(!e)setConfirm(true)};
- const run=async()=>{setBusy(true);try{const t=await svc[mode](user,acct,n,note.trim());setRes({ok:true,t});setAmt('');setNote('');toast(mode==='deposit'?'Deposit successful':'Withdrawal successful')}catch(e){setRes({ok:false,msg:e.message});toast(e.message,'err')}setBusy(false);setConfirm(false)};
+ const check=()=>{let e='';if(!a)e='Select an account.';else if(a.status!=='active')e='This account is not active.';else if(!amt||isNaN(n)||n<=0)e='Enter an amount greater than zero.';else if(!/^\d+(\.\d{1,2})?$/.test(amt))e='Use at most 2 decimal places.';else if(!USE_BACKEND&&mode==='deposit'&&n>500000)e='Demo deposit limit is ₹5,00,000.';else if(!USE_BACKEND&&mode==='withdraw'&&n>a.balance)e='Insufficient balance. Available: '+fmt(a.balance,a.currency);setErr(e);if(!e)setConfirm(true)};
+ const run=async()=>{setBusy(true);try{const t=await svc[mode](user,acct,USE_BACKEND?amt:n,note.trim());setRes({ok:true,t});setAmt('');setNote('');toast(mode==='deposit'?'Deposit successful':'Withdrawal successful')}catch(e){setRes({ok:false,msg:e.message,retry:e.status===0||e.status>=500||e.status===408||e.status===429});toast(e.message,'err')}setBusy(false);setConfirm(false)};
  return <><Title t="Deposit & Withdraw" sub="Manage deposits and withdrawals"/>
   <Card className="max-w-lg"><div className="mb-4 grid grid-cols-2 rounded-lg bg-slate-100 p-1 text-sm dark:bg-navy-950">{[['deposit','Deposit'],['withdraw','Withdraw']].map(([k,l])=><button key={k} onClick={()=>{setMode(k);setErr('')}} className={cx('rounded-md py-1.5',mode===k&&'bg-white font-medium shadow dark:bg-navy-700')}>{l}</button>)}</div>
-   <div className="space-y-3"><Field label="Account"><select className={inp} value={acct} onChange={e=>setAcct(e.target.value)}>{accts.map(x=><option key={x.id} value={x.id}>{x.nick} ••{x.no.slice(-4)} — {fmt(x.balance)}</option>)}</select></Field>
-    <Field label="Amount (₹)" error={err}><input className={inp} inputMode="decimal" placeholder="0.00" value={amt} onChange={e=>setAmt(e.target.value)}/></Field>
+   <div className="space-y-3"><Field label="Account"><select className={inp} value={acct} onChange={e=>setAcct(e.target.value)}>{accts.map(x=><option key={x.id} value={x.id}>{x.nick} ••{x.no.slice(-4)} — {fmt(x.balance,x.currency)}</option>)}</select></Field>
+    <Field label={amountLabel(a)} error={err}><input className={inp} inputMode="decimal" placeholder="0.00" value={amt} onChange={e=>setAmt(e.target.value)}/></Field>
     <Field label="Note (optional)"><input className={inp} maxLength={60} value={note} onChange={e=>setNote(e.target.value)}/></Field>
     <Btn className="w-full" onClick={check}>Continue</Btn></div></Card>
-  {confirm&&<Modal title={`Confirm ${mode}`} onClose={()=>!busy&&setConfirm(false)}><p className="text-sm">{mode==='deposit'?'Deposit':'Withdraw'} <b>{fmt(n)}</b> {mode==='deposit'?'into':'from'} <b>{a.nick} ••{a.no.slice(-4)}</b>?</p><div className="mt-4 flex gap-2"><Btn v="out" className="flex-1" disabled={busy} onClick={()=>setConfirm(false)}>Cancel</Btn><Btn busy={busy} className="flex-1" onClick={run}>Confirm</Btn></div></Modal>}
-  {res&&(res.ok?<TxDetail t={res.t} title="✓ Transaction successful" onClose={()=>setRes(null)}/>:<Modal title="Transaction failed" onClose={()=>setRes(null)}><p className="text-sm text-red-600">{res.msg}</p><Btn className="mt-4 w-full" onClick={()=>setRes(null)}>Close</Btn></Modal>)}</>}
+  {confirm&&<Modal title={`Confirm ${mode}`} onClose={()=>!busy&&setConfirm(false)}><p className="text-sm">{mode==='deposit'?'Deposit':'Withdraw'} <b>{fmt(n,a.currency)}</b> {mode==='deposit'?'into':'from'} <b>{a.nick} ••{a.no.slice(-4)}</b>?</p><div className="mt-4 flex gap-2"><Btn v="out" className="flex-1" disabled={busy} onClick={()=>setConfirm(false)}>Cancel</Btn><Btn busy={busy} className="flex-1" onClick={run}>Confirm</Btn></div></Modal>}
+  {res&&(res.ok?<TxDetail t={res.t} title="✓ Transaction successful" onClose={()=>setRes(null)}/>:<Modal title="Transaction failed" onClose={()=>setRes(null)}><p className="text-sm text-red-600">{res.msg}</p>{res.retry&&<Btn busy={busy} className="mt-4 w-full" onClick={run}>Retry same request</Btn>}<Btn v="out" className="mt-4 w-full" disabled={busy} onClick={()=>setRes(null)}>Close</Btn></Modal>)}</>}
 
 /* ---------- Transfer ---------- */
 function Transfer(){
  const {user,svc,toast,db}=useApp();const {accts}=useMine();const [from,setFrom]=useState(accts[0]?.id||'');const [to,setTo]=useState('');const [amt,setAmt]=useState('');const [note,setNote]=useState('');const [err,setErr]=useState({});
  const [confirm,setConfirm]=useState(false);const [busy,setBusy]=useState(false);const [res,setRes]=useState(null);
  const f=accts.find(a=>a.id===from);const rec=db.accounts.find(a=>a.no===to.trim().toUpperCase());const recUser=rec&&db.users.find(u=>u.id===rec.userId);const n=parseFloat(amt);
- const check=()=>{const e={};if(!f)e.from='Select a sender account.';if(!to.trim())e.to='Enter or pick a recipient account number.';else if(!rec)e.to='No FinCore account found with that number.';else if(rec.id===from)e.to='Cannot transfer to the same account.';else if(rec.status!=='active')e.to='Recipient account is not active.';
-  if(!amt||isNaN(n)||n<=0)e.amt='Enter an amount greater than zero.';else if(!/^\d+(\.\d{1,2})?$/.test(amt))e.amt='Use at most 2 decimal places.';else if(f&&n>f.balance)e.amt='Insufficient balance. Available: '+fmt(f.balance);else if(f&&f.status!=='active')e.from='Sender account is not active.';
+ const check=()=>{const e={};if(!f)e.from='Select a sender account.';if(!to.trim())e.to='Enter or pick a recipient account number.';else if(!USE_BACKEND&&!rec)e.to='No FinCore account found with that number.';else if(rec?.id===from)e.to='Cannot transfer to the same account.';else if(rec&&rec.status!=='active')e.to='Recipient account is not active.';
+  if(!amt||isNaN(n)||n<=0)e.amt='Enter an amount greater than zero.';else if(!/^\d+(\.\d{1,2})?$/.test(amt))e.amt='Use at most 2 decimal places.';else if(!USE_BACKEND&&f&&n>f.balance)e.amt='Insufficient balance. Available: '+fmt(f.balance,f.currency);else if(f&&f.status!=='active')e.from='Sender account is not active.';
   setErr(e);if(!Object.keys(e).length)setConfirm(true)};
- const run=async()=>{setBusy(true);try{const t=await svc.transfer(user,from,to,n,note.trim());setRes({ok:true,t});setAmt('');setNote('');setTo('');toast('Transfer successful')}catch(e){setRes({ok:false,msg:e.message});toast(e.message,'err')}setBusy(false);setConfirm(false)};
+ const run=async()=>{setBusy(true);try{const t=await svc.transfer(user,from,to,USE_BACKEND?amt:n,note.trim());setRes({ok:true,t});setAmt('');setNote('');setTo('');toast('Transfer successful')}catch(e){setRes({ok:false,msg:e.message,retry:e.status===0||e.status>=500||e.status===408||e.status===429});toast(e.message,'err')}setBusy(false);setConfirm(false)};
  const others=accts.filter(a=>a.id!==from);
  return <><Title t="Money Transfer" sub="Transfer funds between FinCore accounts"/>
   <Card className="max-w-lg"><div className="space-y-3">
-   <Field label="From account" error={err.from}><select className={inp} value={from} onChange={e=>setFrom(e.target.value)}>{accts.map(x=><option key={x.id} value={x.id}>{x.nick} ••{x.no.slice(-4)} — {fmt(x.balance)}</option>)}</select></Field>
-   <Field label="Recipient account number" error={err.to}><input className={inp} placeholder="e.g. FCN2002345601" value={to} onChange={e=>setTo(e.target.value)}/></Field>
-   {others.length>0&&<div className="flex flex-wrap gap-2 text-xs">{others.map(o=><button key={o.id} className="rounded-full border border-slate-300 px-2 py-1 dark:border-slate-600" onClick={()=>setTo(o.no)}>My {o.nick}</button>)}<button className="rounded-full border border-slate-300 px-2 py-1 dark:border-slate-600" onClick={()=>setTo('FCN2002345601')}>Demo: Arjun Mehta</button></div>}
+   <Field label="From account" error={err.from}><select className={inp} value={from} onChange={e=>setFrom(e.target.value)}>{accts.map(x=><option key={x.id} value={x.id}>{x.nick} ••{x.no.slice(-4)} — {fmt(x.balance,x.currency)}</option>)}</select></Field>
+   <Field label="Recipient account number" error={err.to}><input className={inp} placeholder={USE_BACKEND?"e.g. 1234-5678-9012":"e.g. FCN2002345601"} value={to} onChange={e=>setTo(e.target.value)}/></Field>
+   {others.length>0&&<div className="flex flex-wrap gap-2 text-xs">{others.map(o=><button key={o.id} className="rounded-full border border-slate-300 px-2 py-1 dark:border-slate-600" onClick={()=>setTo(o.no)}>My {o.nick}</button>)}{!USE_BACKEND&&<button className="rounded-full border border-slate-300 px-2 py-1 dark:border-slate-600" onClick={()=>setTo('FCN2002345601')}>Demo: Arjun Mehta</button>}</div>}
    {rec&&recUser&&<p className="text-xs text-emerald-600">Recipient: {recUser.name} ({rec.type})</p>}
-   <Field label="Amount (₹)" error={err.amt}><input className={inp} inputMode="decimal" placeholder="0.00" value={amt} onChange={e=>setAmt(e.target.value)}/></Field>
+   <Field label={amountLabel(f)} error={err.amt}><input className={inp} inputMode="decimal" placeholder="0.00" value={amt} onChange={e=>setAmt(e.target.value)}/></Field>
    <Field label="Note (optional)"><input className={inp} maxLength={60} value={note} onChange={e=>setNote(e.target.value)}/></Field>
    <Btn className="w-full" onClick={check}>Review transfer</Btn></div></Card>
-  {confirm&&<Modal title="Confirm transfer" onClose={()=>!busy&&setConfirm(false)}><dl className="space-y-1 text-sm"><div>From: <b>{f.nick} ••{f.no.slice(-4)}</b></div><div>To: <b>{recUser.name} ••{rec.no.slice(-4)}</b></div><div>Amount: <b>{fmt(n)}</b></div></dl><div className="mt-4 flex gap-2"><Btn v="out" className="flex-1" disabled={busy} onClick={()=>setConfirm(false)}>Cancel</Btn><Btn busy={busy} className="flex-1" onClick={run}>Confirm</Btn></div></Modal>}
-    {res&&(res.ok?<TxDetail t={res.t} title="✓ Transfer receipt" onClose={()=>setRes(null)}/>:<Modal title="Transfer failed" onClose={()=>setRes(null)}><p className="text-sm text-red-600">{res.msg}</p><Btn className="mt-4 w-full" onClick={()=>setRes(null)}>Close</Btn></Modal>)}</>}
+  {confirm&&<Modal title="Confirm transfer" onClose={()=>!busy&&setConfirm(false)}><dl className="space-y-1 text-sm"><div>From: <b>{f.nick} ••{f.no.slice(-4)}</b></div><div>To: <b>{recUser?recUser.name+' ••'+rec.no.slice(-4):to.trim()}</b></div><div>Amount: <b>{fmt(n,f.currency)}</b></div></dl><div className="mt-4 flex gap-2"><Btn v="out" className="flex-1" disabled={busy} onClick={()=>setConfirm(false)}>Cancel</Btn><Btn busy={busy} className="flex-1" onClick={run}>Confirm</Btn></div></Modal>}
+    {res&&(res.ok?<TxDetail t={res.t} title="✓ Transfer receipt" onClose={()=>setRes(null)}/>:<Modal title="Transfer failed" onClose={()=>setRes(null)}><p className="text-sm text-red-600">{res.msg}</p>{res.retry&&<Btn busy={busy} className="mt-4 w-full" onClick={run}>Retry same request</Btn>}<Btn v="out" className="mt-4 w-full" disabled={busy} onClick={()=>setRes(null)}>Close</Btn></Modal>)}</>}
 
 /* ---------- History ---------- */
 function Filters({q,setQ,from,setFrom,to,setTo,st,setSt,ty,setTy}){return <div className="mb-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-5"><div className="relative lg:col-span-1"><span className="absolute left-2.5 top-2.5 text-slate-400"><Ic n="search"/></span><input className={inp+' pl-8'} placeholder="Search…" value={q} onChange={e=>setQ(e.target.value)}/></div><input type="date" className={inp} value={from} onChange={e=>setFrom(e.target.value)} aria-label="From date"/><input type="date" className={inp} value={to} onChange={e=>setTo(e.target.value)} aria-label="To date"/><select className={inp} value={st} onChange={e=>setSt(e.target.value)}><option value="">All statuses</option><option>completed</option><option>failed</option><option>pending</option></select><select className={inp} value={ty} onChange={e=>setTy(e.target.value)}><option value="">All types</option><option value="deposit">Deposit</option><option value="withdrawal">Withdrawal</option><option value="transfer">Transfer</option></select></div>}
 const useFilter=(list,db)=>{const [q,setQ]=useState('');const [from,setFrom]=useState('');const [to,setTo]=useState('');const [st,setSt]=useState('');const [ty,setTy]=useState('');
- const out=list.filter(t=>(!q||(t.desc+t.id+acctName(db,t.from)+acctName(db,t.to)).toLowerCase().includes(q.toLowerCase()))&&(!from||t.date.slice(0,10)>=from)&&(!to||t.date.slice(0,10)<=to)&&(!st||t.status===st)&&(!ty||t.type===ty));
+ const out=list.filter(t=>(!q||(t.desc+t.id+acctName(db,t.from)+acctName(db,t.to)).toLowerCase().includes(q.toLowerCase()))&&(!from||localDay(new Date(t.date))>=from)&&(!to||localDay(new Date(t.date))<=to)&&(!st||t.status===st)&&(!ty||t.type===ty));
  return {out,props:{q,setQ,from,setFrom,to,setTo,st,setSt,ty,setTy}}};
 function History(){
  const {db}=useApp();const {ids,txns}=useMine();const {out,props}=useFilter(txns,db);const [sel,setSel]=useState(null);
@@ -352,37 +476,40 @@ function History(){
 /* ---------- Statements ---------- */
 /* ---------- Statements ---------- */
 function Statements() {
-  const { toast } = useApp();
+  const { svc, toast, db } = useApp();
   const { accts, txns } = useMine();
+  const [acct, setAcct] = useState(USE_BACKEND?(accts[0]?.id||''):'all');
+  const [from, setFrom] = useState(localDay(new Date(Date.now() - 30 * 864e5)));
+  const [to, setTo] = useState(localDay(new Date()));
+  const [result, setResult] = useState(null);
+  const [attempt, setAttempt] = useState(0);
+  const account = accts.find(a=>a.id===acct);
+  const currency = account?.currency||'INR';
+  const err = !from||!to ? 'Select both dates.' : from > to ? 'Start date must be before end date.' : '';
+  const key = [acct,from,to,attempt].join('|');
 
-  const [acct, setAcct] = useState('all');
-  const [from, setFrom] = useState(
-    new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10)
-  );
-  const [to, setTo] = useState(
-    new Date().toISOString().slice(0, 10)
-  );
+  useEffect(()=>{
+    if(!USE_BACKEND || !account || err)return;
+    let current=true;
+    const ledger=db.txns;
+    svc.statement(account,from,to)
+      .then(data=>{if(current)setResult({key,ledger,data})})
+      .catch(error=>{if(current)setResult({key,ledger,error:error.message})});
+    return ()=>{current=false};
+  },[key,db.txns]);
 
-  const err = from > to
-    ? 'Start date must be before end date.'
-    : '';
-
-  const rows = err
-    ? []
-    : txns
-        .filter(
-          t =>
-            t.status === 'completed' &&
-            t.date.slice(0, 10) >= from &&
-            t.date.slice(0, 10) <= to &&
-            (acct === 'all' || t.from === acct || t.to === acct)
-        )
-        .sort((a, b) => a.date.localeCompare(b.date));
-
-  const sgn = t =>
-    acct === 'all'
-      ? signed(t, new Set(accts.map(a => a.id)))
-      : signed(t, new Set([acct]));
+  const currentResult = result?.key===key && result.ledger===db.txns ? result : null;
+  const statement = currentResult?.data;
+  const serverError = currentResult?.error;
+  const loading = USE_BACKEND && !!account && !err && !currentResult;
+  const source = USE_BACKEND ? statement?.transactions||[] : txns;
+  const rows = err ? [] : source.filter(t =>
+    t.status === 'completed' &&
+    (USE_BACKEND || (localDay(new Date(t.date)) >= from && localDay(new Date(t.date)) <= to)) &&
+    (acct === 'all' || t.from === acct || t.to === acct)
+  ).sort((a,b)=>a.date.localeCompare(b.date));
+  const ids=new Set(acct==='all'?accts.map(a=>a.id):[acct]);
+  const sgn=t=>signed(t,ids);
 
   // Download statement as PDF
 const download = () => {
@@ -391,8 +518,8 @@ const download = () => {
     return;
   }
 
-  if (!rows.length) {
-    toast('No transactions available to export.', 'err');
+  if ((USE_BACKEND&&!statement)||(!USE_BACKEND&&!rows.length)) {
+    toast('No statement available to export.', 'err');
     return;
   }
 
@@ -419,6 +546,7 @@ const doc = new jsPDF('landscape', 'mm', 'a4');
     if (s > 0) totalCredit += s;
     if (s < 0) totalDebit += Math.abs(s);
   });
+  if(statement){totalCredit=Number(statement.totalDeposits);totalDebit=Number(statement.totalWithdrawals)}
 
   // PDF Header
   const drawHeader = () => {
@@ -439,13 +567,17 @@ const doc = new jsPDF('landscape', 'mm', 'a4');
         ? 'All Accounts'
         : accts.find(a => a.id === acct)?.nick || 'Selected Account';
 
-    doc.text(`Account: ${accountName}`, 14, 43);
+    doc.text(`Account: ${statement?.accountNumber||accountName}`, 14, 43);
+    if(statement){
+      doc.text(`Opening balance: ${currency} ${Number(statement.openingBalance).toFixed(2)}`,14,49);
+      doc.text(`Closing balance: ${currency} ${Number(statement.closingBalance).toFixed(2)}`,180,49);
+    }
 
     doc.setFont('helvetica', 'bold');
-    doc.text(`Total Credit: INR ${totalCredit.toFixed(2)}`, 180, 36);
-    doc.text(`Total Debit: INR ${totalDebit.toFixed(2)}`, 180, 43);
+    doc.text(`Total Credit: ${currency} ${totalCredit.toFixed(2)}`, 180, 36);
+    doc.text(`Total Debit: ${currency} ${totalDebit.toFixed(2)}`, 180, 43);
 
-    doc.line(14, 49, pageWidth - 14, 49);
+    doc.line(14, 52, pageWidth - 14, 52);
 
     // Table headings
     doc.setFontSize(9);
@@ -454,8 +586,8 @@ const doc = new jsPDF('landscape', 'mm', 'a4');
     doc.text('Reference', 48, 57);
     doc.text('Type', 100, 57);
     doc.text('Description', 130, 57);
-    doc.text('Credit (INR)', 220, 57);
-    doc.text('Debit (INR)', 260, 57);
+    doc.text('Credit ('+currency+')', 220, 57);
+    doc.text('Debit ('+currency+')', 260, 57);
 
     doc.line(14, 60, pageWidth - 14, 60);
   };
@@ -475,7 +607,8 @@ const doc = new jsPDF('landscape', 'mm', 'a4');
       80
     );
 
-    const rowHeight = Math.max(7, description.length * 4);
+    const reference = doc.splitTextToSize(String(t.reference||t.id), 48);
+    const rowHeight = Math.max(7, description.length * 4, reference.length * 4);
 
     // Add another page if required
     if (y + rowHeight > 190) {
@@ -488,7 +621,7 @@ const doc = new jsPDF('landscape', 'mm', 'a4');
     }
 
     doc.text(dt(t.date), 14, y);
-    doc.text(String(t.id).slice(0, 22), 48, y);
+    doc.text(reference, 48, y);
     doc.text(String(t.type).toUpperCase(), 100, y);
 
     doc.text(description, 130, y);
@@ -568,7 +701,7 @@ toast('PDF statement downloaded successfully!');
               value={acct}
               onChange={e => setAcct(e.target.value)}
             >
-              <option value="all">All accounts</option>
+              {!USE_BACKEND&&<option value="all">All accounts</option>}
 
               {accts.map(a => (
                 <option key={a.id} value={a.id}>
@@ -599,7 +732,7 @@ toast('PDF statement downloaded successfully!');
           <div className="flex items-end">
             <Btn
   className="w-full"
-  disabled={!!err}
+  disabled={!!err||(USE_BACKEND&&!statement)}
   onClick={download}
 >
   <Ic n="dl" />
@@ -609,7 +742,13 @@ toast('PDF statement downloaded successfully!');
 
         </div>
 
-        <div className="mt-4">
+        {loading&&<p role="status" className="mt-4 text-sm text-slate-500">Loading statement…</p>}
+        {serverError&&<div className="mt-4 text-sm text-red-600"><p role="alert">{serverError}</p><Btn v="out" className="mt-2" onClick={()=>setAttempt(n=>n+1)}>Retry</Btn></div>}
+        {statement&&<dl className="mt-4 grid gap-3 text-sm sm:grid-cols-4">
+          {[['Opening balance',statement.openingBalance],['Credits',statement.totalDeposits],['Debits',statement.totalWithdrawals],['Closing balance',statement.closingBalance]].map(([label,value])=>
+            <div key={label}><dt className="text-slate-500">{label}</dt><dd className="font-semibold">{fmt(value,currency)}</dd></div>)}
+        </dl>}
+        {(!USE_BACKEND||statement)&&<div className="mt-4">
           <Table
             cols={[
               'Date',
@@ -624,14 +763,14 @@ toast('PDF statement downloaded successfully!');
 
               return [
                 dt(t.date),
-                t.id,
+                t.reference||t.id,
                 t.desc,
-                s > 0 ? fmt(s) : '',
-                s < 0 ? fmt(-s) : ''
+                s > 0 ? fmt(s,currency) : '',
+                s < 0 ? fmt(-s,currency) : ''
               ];
             })}
           />
-        </div>
+        </div>}
       </Card>
     </>
   );
@@ -724,7 +863,146 @@ function AdminPayments(){
  <div className="mt-4 grid gap-4 lg:grid-cols-2"><Card><h2 className="font-semibold">Settlement management</h2><p className="mt-1 text-sm text-slate-500">Demo settlement states: settled, on hold, failed.</p><div className="mt-3 space-y-2">{demoPayments.map(p=><div key={p.id} className="flex justify-between gap-3 border-b py-2 text-sm dark:border-slate-700"><span>{p.id} · {p.method}</span><Badge s={p.settlement}/></div>)}</div></Card><Card><h2 className="font-semibold">Saga execution</h2><p className="mt-1 text-sm text-slate-500">Illustrative payment orchestration sequence.</p><div className="mt-5 flex flex-wrap items-center gap-2">{['Debit','Credit','Notify'].map((s,i)=><React.Fragment key={s}><div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm font-semibold text-blue-800">{i+1}. {s}</div>{i<2&&<span>→</span>}</React.Fragment>)}</div></Card></div></>;
 }
 
-function KYC(){const {user,db,svc,toast}=useApp();const saved=db.kyc[user.id]||{};const [files,setFiles]=useState({});const [mobile,setMobile]=useState(user.phone||'');const [otp,setOtp]=useState('');const [sent,setSent]=useState(false);const [verified,setVerified]=useState(false);const [busy,setBusy]=useState(false);const choose=(key)=>e=>{const f=e.target.files?.[0];if(f)setFiles(v=>({...v,[key]:f.name,[key.replace('File','Doc')]:f}))};const submit=async()=>{if(!(files.panFile||saved.panFile)||!(files.addressFile||saved.addressFile)){toast('Select both identity and address proof documents.','err');return}if(!verified&&saved.otpVerified!=='yes'){toast('Verify the demo mobile OTP before submitting.','err');return}setBusy(true);await svc.saveKyc(user,{...files,mobile,otpVerified:'yes',status:'submitted'});setBusy(false);toast('KYC application submitted for admin review.');};const status=saved.status||'not_submitted';return <><Title t="KYC Verification" sub="Submit identity and address proof and track the review decision."/><div className="grid gap-4 lg:grid-cols-2"><Card><h2 className="mb-3 font-semibold">Identity documents</h2><div className="space-y-3"><Field label="PAN card (sample file)"><input className={inp} type="file" accept="image/*,.pdf" onChange={choose('panFile')}/><small className="text-slate-500">{files.panFile||saved.panFile||'No file selected'}</small></Field><Field label="Address proof (sample file)"><input className={inp} type="file" accept="image/*,.pdf" onChange={choose('addressFile')}/><small className="text-slate-500">{files.addressFile||saved.addressFile||'No file selected'}</small></Field><Field label="Registered mobile number"><input className={inp} maxLength="10" value={mobile} onChange={e=>setMobile(e.target.value)}/></Field><div className="flex gap-2"><Btn v="out" onClick={()=>{setSent(true);setVerified(false);toast('Demo OTP sent: use 123456.')}}>Send demo OTP</Btn>{sent&&<span className="self-center text-xs text-emerald-600">OTP sent (demo)</span>}</div>{sent&&<div className="flex gap-2"><input className={inp} maxLength="6" placeholder="Enter 123456" value={otp} onChange={e=>setOtp(e.target.value)}/><Btn v="out" onClick={()=>{setVerified(otp==='123456');toast(otp==='123456'?'Mobile verified (demo).':'Invalid demo OTP.',otp==='123456'?'ok':'err')}}>Verify</Btn></div>}<div className="text-xs">Mobile verification: <Badge s={verified||saved.otpVerified==='yes'?'verified':'pending'}/></div><Btn busy={busy} onClick={submit}>Submit KYC for review</Btn></div></Card><Card><h2 className="font-semibold">Verification status</h2><div className="mt-3 flex items-center justify-between border-b py-3 dark:border-slate-700"><span className="text-sm">Overall KYC</span><Badge s={status}/></div><div className="space-y-3 py-3 text-sm"><p>✓ Profile information</p><p>{saved.panFile||files.panFile?'✓':'○'} PAN document selected</p><p>{saved.addressFile||files.addressFile?'✓':'○'} Address document selected</p><p>{saved.otpVerified==='yes'||verified?'✓':'○'} Mobile OTP verification</p></div>{saved.reviewNote&&<div className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">Admin review note: {saved.reviewNote}</div>}{status==='rejected'&&<p className="mt-2 text-xs text-red-600">Your application was rejected. Update your documents and resubmit.</p>}</Card></div></>}
+function KYC() {
+  return USE_BACKEND ? <CustomerKycStatus/> : <DemoKyc/>;
+}
+
+function AKYC() {
+  return USE_BACKEND ? <StaffKycReview/> : <DemoKycReview/>;
+}
+
+function useKycStatus(customerId) {
+  const [record, setRecord] = useState(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let active = true;
+    api('/api/customers/' + encodeURIComponent(customerId) + '/kyc')
+      .then(data => { if (active) setRecord(data); })
+      .catch(err => { if (active) setError(err.message); });
+    return () => { active = false; };
+  }, [customerId]);
+  return {record, setRecord, error};
+}
+
+function CustomerKycStatus() {
+  const {user} = useApp();
+  const {record, error} = useKycStatus(user.customerId);
+  return <>
+    <Title t="KYC Verification"/>
+    <Card>
+      {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+      {!record && !error && <p role="status" className="text-sm">Loading verification status…</p>}
+      {record && <div className="space-y-3">
+        <div className="flex items-center gap-3"><span className="text-sm">Verification status</span><Badge s={record.kycStatus.toLowerCase()}/></div>
+        {record.kycNotes && <p className="text-sm">Review note: {record.kycNotes}</p>}
+        <p className="text-sm text-slate-500">Document submission is currently unavailable in connected mode.</p>
+      </div>}
+    </Card>
+  </>;
+}
+
+function StaffKycReview() {
+  const [page, setPage] = useState(0);
+  const [directory, setDirectory] = useState(null);
+  const [customerId, setCustomerId] = useState('');
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let active = true;
+    api('/api/customers?page=' + page + '&size=20')
+      .then(data => {
+        if (!active) return;
+        setDirectory(data);
+        setCustomerId(data.content[0]?.id || '');
+      })
+      .catch(err => { if (active) setError(err.message); });
+    return () => { active = false; };
+  }, [page]);
+
+  function showPage(nextPage) {
+    setDirectory(null);
+    setCustomerId('');
+    setError('');
+    setPage(nextPage);
+  }
+
+  return <>
+    <Title t="KYC Review"/>
+    <Card className="mb-4">
+      {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+      {!directory && !error && <p role="status" className="text-sm">Loading customers…</p>}
+      {directory && !directory.content.length && <p className="text-sm">No customers found.</p>}
+      {!!directory?.content.length && <>
+        <Field label="Customer">
+          <select className={inp} value={customerId} onChange={event => setCustomerId(event.target.value)}>
+            {directory.content.map(customer => <option key={customer.id} value={customer.id}>{customer.fullName} ({customer.email})</option>)}
+          </select>
+        </Field>
+        {directory.totalPages > 1 && <div className="mt-3 flex items-center gap-3">
+          <Btn v="out" disabled={page === 0} onClick={() => showPage(page - 1)}>Previous</Btn>
+          <span className="text-sm">Page {page + 1} of {directory.totalPages}</span>
+          <Btn v="out" disabled={page + 1 >= directory.totalPages} onClick={() => showPage(page + 1)}>Next</Btn>
+        </div>}
+      </>}
+    </Card>
+    {customerId && <KycReviewForm key={customerId} customerId={customerId}/>}
+  </>;
+}
+
+function KycReviewForm({customerId}) {
+  const {toast} = useApp();
+  const {record, setRecord, error} = useKycStatus(customerId);
+  const [busy, setBusy] = useState(false);
+  const [saveError, setSaveError] = useState('');
+
+  async function save(event) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    setBusy(true);
+    setSaveError('');
+    try {
+      const updated = await api('/api/customers/' + encodeURIComponent(customerId) + '/kyc', 'PATCH', {
+        status: form.get('status'),
+        riskLevel: form.get('riskLevel'),
+        notes: form.get('notes').trim() || null
+      });
+      setRecord(updated);
+      toast('KYC review saved.');
+    } catch (err) {
+      setSaveError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <Card>
+    {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+    {!record && !error && <p role="status" className="text-sm">Loading review…</p>}
+    {record && <form className="max-w-xl space-y-4" onSubmit={save}>
+      <h2 className="font-semibold">{record.customerName}</h2>
+      <Field label="Verification status">
+        <select className={inp} name="status" defaultValue={record.kycStatus}>
+          <option value="PENDING">Pending</option>
+          <option value="VERIFIED">Verified</option>
+          <option value="REJECTED">Rejected</option>
+        </select>
+      </Field>
+      <Field label="Risk level">
+        <select className={inp} name="riskLevel" defaultValue={record.riskLevel || 'LOW'}>
+          <option value="LOW">Low</option>
+          <option value="MEDIUM">Medium</option>
+          <option value="HIGH">High</option>
+        </select>
+      </Field>
+      <Field label="Review note">
+        <textarea className={inp} name="notes" rows="3" maxLength="1000" defaultValue={record.kycNotes || ''}/>
+      </Field>
+      {saveError && <p role="alert" className="text-sm text-red-600">{saveError}</p>}
+      <Btn type="submit" busy={busy}>Save review</Btn>
+    </form>}
+  </Card>;
+}
+
+function DemoKyc(){const {user,db,svc,toast}=useApp();const saved=db.kyc[user.id]||{};const [files,setFiles]=useState({});const [mobile,setMobile]=useState(user.phone||'');const [otp,setOtp]=useState('');const [sent,setSent]=useState(false);const [verified,setVerified]=useState(false);const [busy,setBusy]=useState(false);const choose=(key)=>e=>{const f=e.target.files?.[0];if(f)setFiles(v=>({...v,[key]:f.name,[key.replace('File','Doc')]:f}))};const submit=async()=>{if(!(files.panFile||saved.panFile)||!(files.addressFile||saved.addressFile)){toast('Select both identity and address proof documents.','err');return}if(!verified&&saved.otpVerified!=='yes'){toast('Verify the demo mobile OTP before submitting.','err');return}setBusy(true);await svc.saveKyc(user,{...files,mobile,otpVerified:'yes',status:'submitted'});setBusy(false);toast('KYC application submitted for admin review.');};const status=saved.status||'not_submitted';return <><Title t="KYC Verification" sub="Submit identity and address proof and track the review decision."/><div className="grid gap-4 lg:grid-cols-2"><Card><h2 className="mb-3 font-semibold">Identity documents</h2><div className="space-y-3"><Field label="PAN card (sample file)"><input className={inp} type="file" accept="image/*,.pdf" onChange={choose('panFile')}/><small className="text-slate-500">{files.panFile||saved.panFile||'No file selected'}</small></Field><Field label="Address proof (sample file)"><input className={inp} type="file" accept="image/*,.pdf" onChange={choose('addressFile')}/><small className="text-slate-500">{files.addressFile||saved.addressFile||'No file selected'}</small></Field><Field label="Registered mobile number"><input className={inp} maxLength="10" value={mobile} onChange={e=>setMobile(e.target.value)}/></Field><div className="flex gap-2"><Btn v="out" onClick={()=>{setSent(true);setVerified(false);toast('Demo OTP sent: use 123456.')}}>Send demo OTP</Btn>{sent&&<span className="self-center text-xs text-emerald-600">OTP sent (demo)</span>}</div>{sent&&<div className="flex gap-2"><input className={inp} maxLength="6" placeholder="Enter 123456" value={otp} onChange={e=>setOtp(e.target.value)}/><Btn v="out" onClick={()=>{setVerified(otp==='123456');toast(otp==='123456'?'Mobile verified (demo).':'Invalid demo OTP.',otp==='123456'?'ok':'err')}}>Verify</Btn></div>}<div className="text-xs">Mobile verification: <Badge s={verified||saved.otpVerified==='yes'?'verified':'pending'}/></div><Btn busy={busy} onClick={submit}>Submit KYC for review</Btn></div></Card><Card><h2 className="font-semibold">Verification status</h2><div className="mt-3 flex items-center justify-between border-b py-3 dark:border-slate-700"><span className="text-sm">Overall KYC</span><Badge s={status}/></div><div className="space-y-3 py-3 text-sm"><p>✓ Profile information</p><p>{saved.panFile||files.panFile?'✓':'○'} PAN document selected</p><p>{saved.addressFile||files.addressFile?'✓':'○'} Address document selected</p><p>{saved.otpVerified==='yes'||verified?'✓':'○'} Mobile OTP verification</p></div>{saved.reviewNote&&<div className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">Admin review note: {saved.reviewNote}</div>}{status==='rejected'&&<p className="mt-2 text-xs text-red-600">Your application was rejected. Update your documents and resubmit.</p>}</Card></div></>}
 function KycDocViewer({doc}){
  const [url,setUrl]=useState('');
  useEffect(()=>{const u=URL.createObjectURL(doc);setUrl(u);return()=>URL.revokeObjectURL(u)},[doc]);
@@ -736,7 +1014,7 @@ function KycDocViewer({doc}){
   :isPdf?<iframe title={doc.name} src={url+'#toolbar=0&navpanes=0'} className="h-full w-full"/>
   :<p className="py-16 text-center text-sm text-slate-500">Preview is not available for this file type. Ask the customer to upload an image or PDF.</p>}
  </div></div>}
-function AKYC(){const {db,user,svc,toast}=useApp();const [notes,setNotes]=useState({});const [viewing,setViewing]=useState(null);const openDoc=(userId,u,label,doc)=>{setViewing({title:label+' — '+u.name,doc});svc.viewKycDoc(user,userId,label,doc.name)};const entries=Object.entries(db.kyc).map(([userId,k])=>({userId,k,u:db.users.find(x=>x.id===userId)})).filter(x=>x.u);const pending=entries.filter(x=>x.k.status==='submitted'||x.k.status==='under_review');const act=async(id,status)=>{try{await svc.reviewKyc(user,id,status,notes[id]);toast('KYC '+status+' (demo).')}catch(e){toast(e.message,'err')}};return <><Title t="KYC Verification Dashboard" sub={`${entries.length} application(s) · ${pending.length} awaiting review`}/><div className="mb-4 grid gap-3 sm:grid-cols-3"><Stat l="Total applications" v={entries.length}/><Stat l="Awaiting review" v={pending.length}/><Stat l="Approved" v={entries.filter(x=>x.k.status==='approved').length}/></div><div className="space-y-4">{entries.length?entries.map(({userId,k,u})=><Card key={userId}><div className="flex flex-wrap items-start justify-between gap-2"><div><h2 className="font-semibold">{u.name}</h2><p className="text-xs text-slate-500">{u.email} · {u.phone} · {k.applicationId||'KYC-'+userId}</p></div><Badge s={k.status||'draft'}/></div><div className="mt-4 grid gap-3 sm:grid-cols-2"><div className="rounded-lg bg-slate-50 p-3 text-sm dark:bg-navy-950"><div className="text-xs text-slate-500">PAN document</div><div className="flex items-center justify-between gap-2"><b className="break-all">{k.panFile||'Not provided'}</b>{k.panDoc?<Btn v="out" className="!px-2 !py-1 !text-xs" onClick={()=>openDoc(userId,u,'PAN document',k.panDoc)}>View</Btn>:k.panFile?<span className="text-xs text-slate-500">File not available</span>:null}</div></div><div className="rounded-lg bg-slate-50 p-3 text-sm dark:bg-navy-950"><div className="text-xs text-slate-500">Address proof</div><div className="flex items-center justify-between gap-2"><b className="break-all">{k.addressFile||'Not provided'}</b>{k.addressDoc?<Btn v="out" className="!px-2 !py-1 !text-xs" onClick={()=>openDoc(userId,u,'Address proof',k.addressDoc)}>View</Btn>:k.addressFile?<span className="text-xs text-slate-500">File not available</span>:null}</div></div><div className="text-sm"><span className="text-slate-500">Mobile:</span> {k.mobile||'—'} · <Badge s={k.otpVerified==='yes'?'verified':'pending'}/></div><div className="text-xs text-slate-500">Submitted / updated: {k.updatedAt?dt(k.updatedAt):'—'}</div></div>{(k.status==='submitted'||k.status==='under_review')&&<div className="mt-3 space-y-2"><Field label="Review note / rejection reason"><input className={inp} value={notes[userId]||''} onChange={e=>setNotes(v=>({...v,[userId]:e.target.value}))} placeholder="Enter note; required when rejecting"/></Field><div className="flex gap-2"><Btn onClick={()=>act(userId,'approved')}>Approve KYC</Btn><Btn v="dng" onClick={()=>{if(!notes[userId]?.trim()){toast('Enter a rejection reason first.','err');return}act(userId,'rejected')}}>Reject KYC</Btn></div></div>}{k.reviewNote&&<p className="mt-3 text-sm text-slate-500">Previous review note: {k.reviewNote}</p>}</Card>):<Card><p className="py-8 text-center text-sm text-slate-500">No KYC applications submitted yet. Customer submissions will appear here.</p></Card>}</div>{viewing&&<Modal wide title={viewing.title} onClose={()=>setViewing(null)}><KycDocViewer doc={viewing.doc}/></Modal>}</>}
+function DemoKycReview(){const {db,user,svc,toast}=useApp();const [notes,setNotes]=useState({});const [viewing,setViewing]=useState(null);const openDoc=(userId,u,label,doc)=>{setViewing({title:label+' — '+u.name,doc});svc.viewKycDoc(user,userId,label,doc.name)};const entries=Object.entries(db.kyc).map(([userId,k])=>({userId,k,u:db.users.find(x=>x.id===userId)})).filter(x=>x.u);const pending=entries.filter(x=>x.k.status==='submitted'||x.k.status==='under_review');const act=async(id,status)=>{try{await svc.reviewKyc(user,id,status,notes[id]);toast('KYC '+status+' (demo).')}catch(e){toast(e.message,'err')}};return <><Title t="KYC Verification Dashboard" sub={`${entries.length} application(s) · ${pending.length} awaiting review`}/><div className="mb-4 grid gap-3 sm:grid-cols-3"><Stat l="Total applications" v={entries.length}/><Stat l="Awaiting review" v={pending.length}/><Stat l="Approved" v={entries.filter(x=>x.k.status==='approved').length}/></div><div className="space-y-4">{entries.length?entries.map(({userId,k,u})=><Card key={userId}><div className="flex flex-wrap items-start justify-between gap-2"><div><h2 className="font-semibold">{u.name}</h2><p className="text-xs text-slate-500">{u.email} · {u.phone} · {k.applicationId||'KYC-'+userId}</p></div><Badge s={k.status||'draft'}/></div><div className="mt-4 grid gap-3 sm:grid-cols-2"><div className="rounded-lg bg-slate-50 p-3 text-sm dark:bg-navy-950"><div className="text-xs text-slate-500">PAN document</div><div className="flex items-center justify-between gap-2"><b className="break-all">{k.panFile||'Not provided'}</b>{k.panDoc?<Btn v="out" className="!px-2 !py-1 !text-xs" onClick={()=>openDoc(userId,u,'PAN document',k.panDoc)}>View</Btn>:k.panFile?<span className="text-xs text-slate-500">File not available</span>:null}</div></div><div className="rounded-lg bg-slate-50 p-3 text-sm dark:bg-navy-950"><div className="text-xs text-slate-500">Address proof</div><div className="flex items-center justify-between gap-2"><b className="break-all">{k.addressFile||'Not provided'}</b>{k.addressDoc?<Btn v="out" className="!px-2 !py-1 !text-xs" onClick={()=>openDoc(userId,u,'Address proof',k.addressDoc)}>View</Btn>:k.addressFile?<span className="text-xs text-slate-500">File not available</span>:null}</div></div><div className="text-sm"><span className="text-slate-500">Mobile:</span> {k.mobile||'—'} · <Badge s={k.otpVerified==='yes'?'verified':'pending'}/></div><div className="text-xs text-slate-500">Submitted / updated: {k.updatedAt?dt(k.updatedAt):'—'}</div></div>{(k.status==='submitted'||k.status==='under_review')&&<div className="mt-3 space-y-2"><Field label="Review note / rejection reason"><input className={inp} value={notes[userId]||''} onChange={e=>setNotes(v=>({...v,[userId]:e.target.value}))} placeholder="Enter note; required when rejecting"/></Field><div className="flex gap-2"><Btn onClick={()=>act(userId,'approved')}>Approve KYC</Btn><Btn v="dng" onClick={()=>{if(!notes[userId]?.trim()){toast('Enter a rejection reason first.','err');return}act(userId,'rejected')}}>Reject KYC</Btn></div></div>}{k.reviewNote&&<p className="mt-3 text-sm text-slate-500">Previous review note: {k.reviewNote}</p>}</Card>):<Card><p className="py-8 text-center text-sm text-slate-500">No KYC applications submitted yet. Customer submissions will appear here.</p></Card>}</div>{viewing&&<Modal wide title={viewing.title} onClose={()=>setViewing(null)}><KycDocViewer doc={viewing.doc}/></Modal>}</>}
 
 /* ---------- Profile ---------- */
 
@@ -745,27 +1023,29 @@ function Profile(){
  const {user,svc,toast}=useApp();const [edit,setEdit]=useState(false);const [f,setF]=useState({name:user.name,phone:user.phone,address:user.address});const [err,setErr]=useState({});const [busy,setBusy]=useState(false);
  const save=async()=>{const e={};if(f.name.trim().length<2)e.name='Enter your full name.';if(!/^\d{10}$/.test(f.phone))e.phone='Enter a 10-digit phone number.';setErr(e);if(Object.keys(e).length)return;setBusy(true);await svc.updateProfile(user,{name:f.name.trim(),phone:f.phone,address:f.address.trim()});setBusy(false);setEdit(false);toast('Profile updated')};
  return <><Title t="Profile"/><Card className="max-w-lg">{edit?<div className="space-y-3"><Field label="Full name" error={err.name}><input className={inp} value={f.name} onChange={e=>setF({...f,name:e.target.value})}/></Field><Field label="Phone" error={err.phone}><input className={inp} maxLength={10} value={f.phone} onChange={e=>setF({...f,phone:e.target.value})}/></Field><Field label="Address"><input className={inp} value={f.address} onChange={e=>setF({...f,address:e.target.value})}/></Field><div className="flex gap-2"><Btn v="out" onClick={()=>{setEdit(false);setErr({})}}>Cancel</Btn><Btn busy={busy} onClick={save}>Save changes</Btn></div></div>
-  :<><dl className="space-y-3 text-sm">{[['Name',user.name],['Email',user.email],['Phone',user.phone],['Address',user.address||'—'],['Customer since',dt(user.joined)],['Status',<Badge s={user.status}/>]].map(([k,v])=><div key={k} className="flex justify-between border-b border-slate-100 pb-2 dark:border-slate-800"><dt className="text-slate-500">{k}</dt><dd className="font-medium">{v}</dd></div>)}</dl><Btn className="mt-4" onClick={()=>{setF({name:user.name,phone:user.phone,address:user.address});setEdit(true)}}>Edit profile</Btn></>}</Card></>}
+  :<><dl className="space-y-3 text-sm">{[['Name',user.name],['Email',user.email],['Phone',user.phone],['Address',user.address||'—'],['Customer since',dt(user.joined)],[USE_BACKEND?'KYC status':'Status',<Badge s={user.status}/>]].map(([k,v])=><div key={k} className="flex justify-between border-b border-slate-100 pb-2 dark:border-slate-800"><dt className="text-slate-500">{k}</dt><dd className="font-medium">{v}</dd></div>)}</dl>{!USE_BACKEND&&<Btn className="mt-4" onClick={()=>{setF({name:user.name,phone:user.phone,address:user.address});setEdit(true)}}>Edit profile</Btn>}</>}</Card></>}
 
 /* ---------- Admin ---------- */
 const Stat=({l,v,s})=><Card><div className="text-sm text-slate-500">{l}</div><div className="mt-1 text-2xl font-bold text-navy-700 dark:text-blue-300">{v}</div>{s&&<div className="text-xs text-slate-500">{s}</div>}</Card>;
 function AOverview(){
- const {db,svc}=useApp();useEffect(()=>{svc.refreshAdmin&&svc.refreshAdmin()},[]);const cust=db.users.filter(u=>u.role==='customer'&&(!USE_BACKEND||u.customerId));const vol=db.txns.filter(t=>t.status==='completed').reduce((s,t)=>s+t.amount,0);
+ const {db}=useApp();const cust=db.users.filter(u=>u.role==='customer');
+ const balances=byCurrency(db.accounts,'balance');
+ const volume=byCurrency(db.txns.filter(t=>t.status==='completed'&&(t.type!=='transfer'||!t.currency||t.from)),'amount');
  const byType=['deposit','withdrawal','transfer'].map(k=>({name:typeLabel[k],value:db.txns.filter(t=>t.type===k).length}));const COL=['#2d5fb8','#f59e0b','#10b981'];
- return <><Title t="Admin Overview" sub="Platform summary (simulated data)"/><div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4"><Stat l="Customers" v={cust.length} s={cust.filter(u=>u.status==='active').length+' active'}/><Stat l="Accounts" v={db.accounts.length} s={fmt(db.accounts.reduce((s,a)=>s+a.balance,0))+' held'}/><Stat l="Transactions" v={db.txns.length} s={db.txns.filter(t=>t.status==='failed').length+' failed'}/><Stat l="Completed volume" v={fmt(vol)}/></div>
+ return <><Title t="Admin Overview" sub={USE_BACKEND?"Platform summary from the backend":"Platform summary (simulated data)"}/><div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4"><Stat l="Customers" v={cust.length} s={USE_BACKEND?cust.filter(u=>u.status==='verified').length+' KYC verified':cust.filter(u=>u.status==='active').length+' active'}/><Stat l="Accounts" v={db.accounts.length} s={balances+' held'}/><Stat l="Transactions" v={db.txns.length} s={db.txns.filter(t=>t.status==='failed').length+' failed'}/><Stat l="Completed volume" v={volume}/></div>
   <div className="mt-4 grid gap-4 lg:grid-cols-2"><Card><h2 className="mb-2 font-semibold">Transactions by type</h2><div className="h-56"><RC.ResponsiveContainer><RC.PieChart><RC.Pie data={byType} dataKey="value" nameKey="name" outerRadius={80} label>{byType.map((_,i)=><RC.Cell key={i} fill={COL[i]}/>)}</RC.Pie><RC.Tooltip/><RC.Legend/></RC.PieChart></RC.ResponsiveContainer></div></Card><Card><h2 className="mb-2 font-semibold">Latest audit events</h2>{db.audit.slice(0,6).map(a=><div key={a.id} className="border-b border-slate-100 py-2 text-sm last:border-0 dark:border-slate-800"><b>{a.action}</b> · {a.actor}<div className="text-xs text-slate-500">{dt(a.date)} — {a.detail}</div></div>)}</Card></div></>}
 function ACustomers(){
- const {db,svc,user,toast}=useApp();useEffect(()=>{svc.refreshAdmin&&svc.refreshAdmin()},[]);const [q,setQ]=useState('');const list=db.users.filter(u=>u.role==='customer'&&(!USE_BACKEND||u.customerId)&&(u.name+u.email+u.phone).toLowerCase().includes(q.toLowerCase()));
+ const {db,svc,user,toast}=useApp();const [q,setQ]=useState('');const list=db.users.filter(u=>u.role==='customer'&&(!USE_BACKEND||u.customerId)&&(u.name+u.email+u.phone).toLowerCase().includes(q.toLowerCase()));
  const flip=async u=>{const s=u.status==='active'?'suspended':'active';await svc.setStatus(user,'user',u.id,s);toast(`${u.name} is now ${s}`)};
- return <><Title t="Customers" sub={`${list.length} customer(s)`}/><Card><input className={inp+' mb-4 max-w-sm'} placeholder="Search name, email, phone…" value={q} onChange={e=>setQ(e.target.value)}/><Table cols={['Name','Email','Phone','Accounts','Joined','Status','Action']} rows={list.map(u=>[u.name,u.email,u.phone,db.accounts.filter(a=>a.userId===u.id).length,dt(u.joined),<Badge s={u.status}/>,<Btn v="out" className="!py-1 !text-xs" onClick={()=>flip(u)}>{u.status==='active'?'Suspend':'Reactivate'}</Btn>])}/></Card></>}
+ return <><Title t="Customers" sub={`${list.length} customer(s)`}/><Card><input className={inp+' mb-4 max-w-sm'} placeholder="Search name, email, phone…" value={q} onChange={e=>setQ(e.target.value)}/><Table cols={['Name','Email','Phone','Accounts','Joined',USE_BACKEND?'KYC status':'Status','Action']} rows={list.map(u=>[u.name,u.email,u.phone,db.accounts.filter(a=>a.userId===u.id).length,dt(u.joined),<Badge s={u.status}/>,USE_BACKEND?'—':<Btn v="out" className="!py-1 !text-xs" onClick={()=>flip(u)}>{u.status==='active'?'Suspend':'Reactivate'}</Btn>])}/></Card></>}
 function AAccounts(){
- const {db,svc,user,toast}=useApp();useEffect(()=>{svc.refreshAdmin&&svc.refreshAdmin()},[]);const [q,setQ]=useState('');const [st,setSt]=useState('');const list=db.accounts.filter(a=>(a.no+a.nick+(db.users.find(u=>u.id===a.userId)?.name||'')).toLowerCase().includes(q.toLowerCase())&&(!st||a.status===st));
- const flip=async a=>{const s=a.status==='active'?'frozen':'active';await svc.setStatus(user,'account',a.id,s);toast(`${a.no} is now ${s}`)};
- return <><Title t="Account Monitoring"/><Card><div className="mb-4 flex flex-wrap gap-2"><input className={inp+' max-w-xs'} placeholder="Search…" value={q} onChange={e=>setQ(e.target.value)}/><select className={inp+' max-w-[10rem]'} value={st} onChange={e=>setSt(e.target.value)}><option value="">All</option><option>active</option><option>frozen</option></select></div><Table cols={['Account no.','Owner','Type','Balance','Status','Action']} rows={list.map(a=>[a.no,db.users.find(u=>u.id===a.userId)?.name,a.type,fmt(a.balance),<Badge s={a.status}/>,<Btn v="out" className="!py-1 !text-xs" onClick={()=>flip(a)}>{a.status==='active'?'Freeze':'Unfreeze'}</Btn>])}/></Card></>}
+ const {db,svc,user,toast}=useApp();const [q,setQ]=useState('');const [st,setSt]=useState('');const list=db.accounts.filter(a=>(a.no+a.nick+(db.users.find(u=>u.id===a.userId)?.name||'')).toLowerCase().includes(q.toLowerCase())&&(!st||a.status===st));
+ const flip=async a=>{const s=a.status==='active'?'frozen':'active';try{await svc.setStatus(user,'account',a.id,s);toast(`${a.no} is now ${s}`)}catch(e){toast(e.message,'err')}};
+ return <><Title t="Account Monitoring"/><Card><div className="mb-4 flex flex-wrap gap-2"><input className={inp+' max-w-xs'} placeholder="Search…" value={q} onChange={e=>setQ(e.target.value)}/><select className={inp+' max-w-[10rem]'} value={st} onChange={e=>setSt(e.target.value)}><option value="">All</option><option>active</option><option>frozen</option>{USE_BACKEND&&<option>closed</option>}</select></div><Table cols={['Account no.','Owner','Type','Balance','Status','Action']} rows={list.map(a=>[a.no,db.users.find(u=>u.id===a.userId)?.name,a.type,fmt(a.balance,a.currency),<Badge s={a.status}/>,a.status==='closed'?'—':<Btn v="out" className="!py-1 !text-xs" onClick={()=>flip(a)}>{a.status==='active'?'Freeze':'Unfreeze'}</Btn>])}/></Card></>}
 function ATxns(){
- const {db,svc}=useApp();useEffect(()=>{svc.refreshAdmin&&svc.refreshAdmin()},[]);const {out,props}=useFilter(db.txns,db);const [sel,setSel]=useState(null);
- return <><Title t="Transaction Monitoring" sub={`${out.length} transaction(s)`}/><Card><Filters {...props}/><Table cols={['Date','Ref','Type','From','To','Amount','Status']} onRow={i=>setSel(out[i])} rows={out.slice(0,100).map(t=>[dt(t.date),t.id,typeLabel[t.type],t.from?acctName(db,t.from):'—',t.to?acctName(db,t.to):'—',fmt(t.amount),<Badge s={t.status}/>])}/></Card>{sel&&<TxDetail t={sel} onClose={()=>setSel(null)}/>}</>}
-function AAudit(){const {db,svc}=useApp();useEffect(()=>{svc.refreshAdmin&&svc.refreshAdmin()},[]);return <><Title t="Audit Logs" sub={USE_BACKEND?"Recorded by the backend (latest 100)":"Actions recorded during this demo session"}/><Card><Table cols={['Time','Actor','Action','Detail']} rows={db.audit.slice(0,150).map(a=>[dt(a.date),a.actor,<span className="font-mono text-xs">{a.action}</span>,a.detail])}/></Card></>}
+ const {db}=useApp();const {out,props}=useFilter(db.txns,db);const [sel,setSel]=useState(null);
+ return <><Title t="Transaction Monitoring" sub={`${out.length} transaction(s)`}/><Card><Filters {...props}/><Table cols={['Date','Ref','Type','From','To','Amount','Status']} onRow={i=>setSel(out[i])} rows={out.slice(0,100).map(t=>[dt(t.date),t.id,typeLabel[t.type],t.from?acctName(db,t.from):'—',t.to?acctName(db,t.to):'—',fmt(t.amount,t.currency),<Badge s={t.status}/>])}/></Card>{sel&&<TxDetail t={sel} onClose={()=>setSel(null)}/>}</>}
+function AAudit(){const {db}=useApp();return <><Title t="Audit Logs" sub={USE_BACKEND?"Recorded by the backend (latest 100)":"Actions recorded during this demo session"}/><Card><Table cols={['Time','Actor','Action','Detail']} rows={db.audit.slice(0,150).map(a=>[dt(a.date),a.actor,<span className="font-mono text-xs">{a.action}</span>,a.detail])}/></Card></>}
 
 ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
 </script></body></html>

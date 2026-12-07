@@ -75,7 +75,7 @@ const Table=({cols,rows,onRow,empty='No records found.'})=><div className="overf
 const signed=(t,ids)=>(ids.has(t.to)?t.amount:0)-(ids.has(t.from)?t.amount:0);
 const acctName=(db,id)=>{const a=db.accounts.find(x=>x.id===id);return a?`${a.nick||a.type} ••${a.no.slice(-4)}`:'External'};
 const typeLabel={deposit:'Deposit',withdrawal:'Withdrawal',transfer:'Transfer'};
-const SimBanner=()=><div className="bg-amber-400 px-3 py-1.5 text-center text-xs font-semibold text-navy-950">SIMULATION ONLY</div>;
+const SimBanner=()=><div className="bg-amber-400 px-3 py-1.5 text-center text-xs font-semibold text-navy-950">Legacy simulation · <a className="underline" href="http://127.0.0.1:5173/">Open the connected app</a></div>;
 
 /* ---------- App ---------- */
 function App(){

@@ -94,6 +94,14 @@ public class SecurityRbacIntegrationTest {
     }
 
     @Test
+    void demoLoginRequiresOptIn() throws Exception {
+        mockMvc.perform(post("/api/auth/demo-login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"demo@fincore.test\",\"password\":\"Demo@1234\"}"))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
     @DisplayName("Customer cannot view audit logs (Forbidden 403)")
     void testCustomerCannotViewAuditLogs() throws Exception {
         mockMvc.perform(get("/api/audit-logs")

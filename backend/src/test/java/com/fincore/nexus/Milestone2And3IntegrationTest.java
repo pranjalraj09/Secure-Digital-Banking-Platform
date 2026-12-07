@@ -3,11 +3,13 @@ package com.fincore.nexus;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fincore.nexus.dto.request.CreateBeneficiaryRequest;
+import com.fincore.nexus.dto.request.DepositRequest;
 import com.fincore.nexus.dto.request.InitiatePaymentRequest;
 import com.fincore.nexus.dto.request.LoanApplicationRequest;
 import com.fincore.nexus.dto.request.LoanDecisionRequest;
 import com.fincore.nexus.dto.request.LoanDisbursementRequest;
 import com.fincore.nexus.dto.request.VerifyBeneficiaryRequest;
+import com.fincore.nexus.dto.request.WithdrawRequest;
 import com.fincore.nexus.entity.Account;
 import com.fincore.nexus.entity.AccountType;
 import com.fincore.nexus.entity.BeneficiaryType;
@@ -53,6 +55,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -177,7 +180,7 @@ class Milestone2And3IntegrationTest {
     }
 
     @Test
-    @DisplayName("End-to-End Loan Origination, Credit Assessment, Approval, Saga Disbursement, and EMI Schedule")
+    @DisplayName("End-to-End Loan Origination, Disbursement, Overdue Collection, and EMI Recovery")
     void testLoanEndToEndWorkflow() throws Exception {
         LoanApplicationRequest applyReq = new LoanApplicationRequest(
                 alice.getId(), aliceAccount.getId(), LoanType.PERSONAL,
@@ -241,6 +244,59 @@ class Milestone2And3IntegrationTest {
         // Verify customer account credited (15000 + 12000 = 27000)
         Account updatedAlice = accountRepository.findById(aliceAccount.getId()).orElseThrow();
         assertThat(updatedAlice.getBalance()).isEqualByComparingTo("27000.00");
+
+        var firstInstallment = loanInstallmentRepository.findByLoanApplicationIdOrderByInstallmentNumberAsc(loanId).getFirst();
+        String dueDate = firstInstallment.getDueDate().toString();
+        String accountRoute = "/api/accounts/" + aliceAccount.getId();
+
+        mockMvc.perform(post(accountRoute + "/transactions/withdraw")
+                        .header("Authorization", aliceToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(new WithdrawRequest(new BigDecimal("27000.00"), "Empty test account", null))))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/loans/emi/process-due")
+                        .header("Authorization", tellerToken)
+                        .param("processDate", dueDate))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.paidCount").value(0))
+                .andExpect(jsonPath("$.overdueCount").value(1));
+
+        var collection = loanCollectionRepository.findByLoanInstallmentId(firstInstallment.getId()).orElseThrow();
+        mockMvc.perform(patch("/api/loans/collections/" + collection.getId())
+                        .header("Authorization", tellerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"status":"IN_PROGRESS","remarks":"Sample follow-up"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("IN_PROGRESS"));
+
+        mockMvc.perform(post(accountRoute + "/transactions/deposit")
+                        .header("Authorization", aliceToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(new DepositRequest(new BigDecimal("1500.00"), "Fund due EMI", null))))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/loans/emi/process-due")
+                        .header("Authorization", tellerToken)
+                        .param("processDate", dueDate))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.paidCount").value(1))
+                .andExpect(jsonPath("$.overdueCount").value(0));
+
+        mockMvc.perform(post("/api/loans/emi/process-due")
+                        .header("Authorization", tellerToken)
+                        .param("processDate", dueDate))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalDueProcessed").value(0));
+
+        mockMvc.perform(get("/api/loans/overdue/customer/" + alice.getId()).header("Authorization", aliceToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(0));
+
+        assertThat(accountRepository.findById(aliceAccount.getId()).orElseThrow().getBalance())
+                .isEqualByComparingTo("433.81");
     }
 
     @Test

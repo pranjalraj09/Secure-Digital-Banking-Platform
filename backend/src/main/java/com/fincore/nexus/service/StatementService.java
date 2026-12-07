@@ -4,13 +4,14 @@ import com.fincore.nexus.dto.response.AccountStatementResponse;
 import com.fincore.nexus.dto.response.TransactionResponse;
 import com.fincore.nexus.entity.Account;
 import com.fincore.nexus.entity.Transaction;
-import com.fincore.nexus.entity.TransactionType;
+import com.fincore.nexus.entity.TransactionStatus;
 import com.fincore.nexus.exception.ResourceNotFoundException;
 import com.fincore.nexus.repository.AccountRepository;
 import com.fincore.nexus.repository.TransactionRepository;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -31,7 +32,7 @@ public class StatementService {
         this.transactionRepository = transactionRepository;
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public AccountStatementResponse generateStatement(UUID accountId, Instant startDate, Instant endDate, Pageable pageable) {
         Account account = accountRepository.findById(accountId)
                 .orElseThrow(() -> new ResourceNotFoundException("Account not found with ID: " + accountId));
@@ -43,43 +44,24 @@ public class StatementService {
             throw new IllegalArgumentException("startDate cannot be after endDate.");
         }
 
-        Page<Transaction> txnPage = transactionRepository.findByAccountIdAndTimestampBetweenOrderByTimestampDesc(
+        Page<Transaction> txnPage = transactionRepository.findByAccountIdAndTimestampBetweenOrderByTimestampDescIdDesc(
                 accountId, effectiveStart, effectiveEnd, pageable);
 
         List<TransactionResponse> txnResponses = txnPage.getContent().stream()
                 .map(TransactionResponse::fromEntity)
                 .toList();
 
-        // Calculate totals across bounded query
-        BigDecimal totalDeposits = BigDecimal.ZERO;
-        BigDecimal totalWithdrawals = BigDecimal.ZERO;
-
-        for (Transaction txn : txnPage.getContent()) {
-            if (txn.getTransactionType() == TransactionType.DEPOSIT) {
-                totalDeposits = totalDeposits.add(txn.getAmount());
-            } else if (txn.getTransactionType() == TransactionType.WITHDRAWAL) {
-                totalWithdrawals = totalWithdrawals.add(txn.getAmount());
-            } else if (txn.getTransactionType() == TransactionType.TRANSFER) {
-                if (txn.getResultingBalance().compareTo(txn.getPreviousBalance()) < 0) {
-                    totalWithdrawals = totalWithdrawals.add(txn.getAmount());
-                } else {
-                    totalDeposits = totalDeposits.add(txn.getAmount());
-                }
-            }
-        }
-
-        BigDecimal openingBalance = BigDecimal.ZERO;
-        BigDecimal closingBalance = account.getBalance();
-
-        if (!txnPage.getContent().isEmpty()) {
-            // Because ordered by timestamp DESC, the last element in list is the earliest in the window
-            Transaction earliest = txnPage.getContent().get(txnPage.getContent().size() - 1);
-            openingBalance = earliest.getPreviousBalance();
-
-            // First element in list is the latest in the window
-            Transaction latest = txnPage.getContent().get(0);
-            closingBalance = latest.getResultingBalance();
-        }
+        TransactionStatus posted = TransactionStatus.COMPLETED;
+        var totals = transactionRepository.summarizeStatement(accountId, posted, effectiveStart, effectiveEnd);
+        BigDecimal totalDeposits = totals.getCredits().orElse(BigDecimal.ZERO);
+        BigDecimal totalWithdrawals = totals.getDebits().orElse(BigDecimal.ZERO);
+        BigDecimal openingBalance = transactionRepository
+                .findFirstByAccountIdAndStatusAndTimestampBeforeOrderByTimestampDescIdDesc(accountId, posted, effectiveStart)
+                .map(Transaction::getResultingBalance)
+                .orElseGet(() -> transactionRepository.findFirstByAccountIdAndStatusOrderByTimestampAscIdAsc(accountId, posted)
+                        .map(Transaction::getPreviousBalance)
+                        .orElse(account.getBalance()));
+        BigDecimal closingBalance = openingBalance.add(totalDeposits).subtract(totalWithdrawals);
 
         return new AccountStatementResponse(
                 account.getId(),

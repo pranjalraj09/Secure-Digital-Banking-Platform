@@ -1,36 +1,44 @@
 # FINCORE Nexus — Frontend Demo
 
-Frontend-only project for the FINCORE Nexus Enterprise Digital Banking Platform.
+Local demo for the FINCORE Nexus Digital Banking Platform. Run it with the Spring Boot backend and PostgreSQL, or use the standalone frontend demo.
 
 ## Included
-- Existing Milestone 1 customer and admin account dashboards, account management, simulated deposits/withdrawals/transfers, transaction history and statements.
-- Milestone 2 loan application, loan origination/review, indicative credit assessment, EMI calculator and repayment schedule, simulated EMI payments, disbursement status and loan administration.
-- Milestone 3 customer IMPS/NEFT/UPI payment simulation, beneficiary management, payment references and downloadable demo receipts; admin payment monitoring, risk flags, hold/approve/reject controls, settlement status and visual Debit → Credit → Notify Saga.
-- Milestone 4 customer KYC submission/status and admin KYC review, document viewing when file data is available, review notes and audit events.
-- Existing customer/admin separation, theme and responsive layout are retained.
+
+- Connected customer and admin sign-in, accounts, deposits, withdrawals, transfers, transaction history, and PDF statements.
+- Backend-backed audit logs, customer KYC status, and staff KYC review.
+- Fixed statement totals across pages and due EMI processing. A failed EMI creates a collection, and a successful retry resolves it.
 
 ## Run locally
-Requirements: Node.js and npm.
 
-```bash
-npm install
-npm run dev
+You’ll need Node.js, npm, Maven, JDK 23, and PostgreSQL. On macOS with Homebrew, start PostgreSQL and create the database user and database once.
+
+```sh
+brew services start postgresql@16
+createuser --pwprompt fincore_local
+createdb --owner=fincore_local fincore_db
 ```
 
-Open the local URL printed by Vite (usually `http://127.0.0.1:5173`).
+Start Spring Boot from the project root. Use the password you chose for `fincore_local`.
+
+```zsh
+export DB_URL=jdbc:postgresql://127.0.0.1:5432/fincore_db
+export DB_USERNAME=fincore_local BANKING_DEMO_ENABLED=true
+read -rs 'DB_PASSWORD?Database password: '
+echo
+export DB_PASSWORD
+mvn -f backend/pom.xml spring-boot:run -Dspring-boot.run.arguments=--server.address=127.0.0.1
+```
+
+In a second terminal, run `npm ci` and `npm run dev`. Open [the frontend](http://127.0.0.1:5173/) or [Swagger UI](http://127.0.0.1:8080/swagger-ui.html).
 
 ## Demo logins
-- Customer: `demo@fincore.test` / `Demo@1234`
-- Admin: `admin@fincore.test` / `Admin@1234`
 
-## Frontend demo limitations
-- Loan applications, credit assessment, loan approval/disbursement, EMI payments, payment rails, fraud scores, settlement/reconciliation and KYC review are frontend demonstrations using mock data.
-- IMPS, NEFT and UPI are not connected to real payment networks. No real funds are transferred.
-- The payment Saga is a visual demonstration; no actual debit, credit or notification is performed.
-- OCR, face match and liveness are not connected to verification providers. KYC review decisions are demo actions.
-- Uploaded KYC documents are handled only in browser memory for the demo. Do not upload real Aadhaar, PAN, financial or other sensitive documents.
-- Demo state is held in memory and resets on refresh. No backend APIs are enabled (`USE_BACKEND=false`).
-- Backend integration is still required for persistence, authentication/authorization, authoritative credit assessment, financial calculations and ledger operations, payment processing, fraud detection, settlement, OCR/biometric checks and immutable audit records.
+Spring Boot creates the sample customer and accounts on startup.
 
-## Backend integration
-The existing frontend API placeholder is retained. Coordinate endpoint contracts with the Spring Boot developer before enabling backend mode. No Java/backend files have been changed or included in this frontend update.
+- Customer login `demo@fincore.test` / `Demo@1234`
+- Admin login `admin@fincore.test` / `Admin@1234`
+
+## Demo limitations
+
+- Use [standalone demo mode](http://127.0.0.1:5173/?mode=demo) to explore the frontend without the backend. Changes reset on refresh.
+- Loan and payment screens still use demo data. KYC document upload and verification still need backend support.

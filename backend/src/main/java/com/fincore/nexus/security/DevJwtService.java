@@ -9,6 +9,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
 import javax.crypto.SecretKey;
 import java.nio.charset.StandardCharsets;
@@ -24,10 +25,16 @@ public class DevJwtService {
     private final long expirationMs;
 
     public DevJwtService(
-            @Value("${banking.jwt.secret:FinCoreNexusSuperSecureDevSecretKeyForJwtSigningMustBe32BytesOrLonger}") String secret,
+            @Value("${banking.jwt.secret:}") String secret,
             @Value("${banking.jwt.expiration-ms:86400000}") long expirationMs) {
-        this.key = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+        this.key = StringUtils.hasText(secret)
+                ? Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8))
+                : Jwts.SIG.HS256.key().build();
         this.expirationMs = expirationMs;
+    }
+
+    public long getExpirationSeconds() {
+        return expirationMs / 1000;
     }
 
     public String generateToken(String username, String role, UUID customerId) {
