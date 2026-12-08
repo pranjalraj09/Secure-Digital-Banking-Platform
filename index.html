@@ -13,7 +13,7 @@
 <style>:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;background:#f1f5fa}.dark body{background:#071428}</style>
 </head><body class="text-slate-800 dark:text-slate-100"><div id="root"></div>
 <script type="text/babel">
-const {useState,useMemo,useEffect,useRef,createContext,useContext}=React;
+const {useState,useMemo,useEffect,useRef,useCallback,createContext,useContext}=React;
 const RC=window.Recharts;
 const fmt=(n,currency='INR')=>Number(n).toLocaleString('en-IN',{style:'currency',currency,minimumFractionDigits:2,maximumFractionDigits:2});
 const uid=p=>p+'-'+Math.random().toString(36).slice(2,8).toUpperCase();
@@ -1243,40 +1243,82 @@ function downloadPaymentReceipt(p,toast) {
 }
 
 function Loans() {
- return USE_BACKEND ? <ConnectedLoans/> : <DemoLoans/>;
+ return USE_BACKEND ? <ConnectedLoans/> : <><OfflineLoanNotice/><DemoLoans/></>;
 }
 
 function ALoans() {
- return USE_BACKEND ? <ConnectedLoanOperations/> : <DemoLoanOperations/>;
+ return USE_BACKEND ? <ConnectedLoanOperations/> : <><OfflineLoanNotice/><DemoLoanOperations/></>;
+}
+
+function OfflineLoanNotice() {
+ return <p className="mb-4 text-sm text-slate-600 dark:text-slate-300">
+  Offline loan applications stay in this tab. <a className="underline" href={otherMode.href}>Use the connected app</a> to share loans between customer and admin sessions.
+ </p>;
 }
 
 function loanLabel(value) {
  return value.toLowerCase().replaceAll('_',' ');
 }
 
-function useConnectedLoans(customerId) {
- const [data,setData]=useState({loans:[],collections:[],npa:[]});
+function useLoanPolling(load) {
+ const [data,setData]=useState({});
  const [loading,setLoading]=useState(true);
  const [error,setError]=useState('');
- const [version,setVersion]=useState(0);
- const refresh=()=>setVersion(value=>value+1);
+ const refreshRef=useRef(null);
  useEffect(()=>{
   let active=true;
-  setLoading(true);
-  setError('');
+  let pending=false;
+  let repeat=false;
+  async function refresh(showProgress=false) {
+   if(showProgress)setLoading(true);
+   if(pending){repeat=repeat||showProgress;return}
+   pending=true;
+   try{
+    const {error:loadError='',...next}=await load();
+    if(active){setData(current=>({...current,...next}));setError(loadError)}
+   }catch(err){if(active)setError(err.message)}
+   finally{
+    pending=false;
+    if(active){
+     if(repeat){repeat=false;refresh(true)}
+     else setLoading(false);
+    }
+   }
+  }
+  function refreshVisible(){if(!document.hidden)refresh()}
+  refreshRef.current=refresh;
+  refresh(true);
+  const interval=window.setInterval(refreshVisible,5000);
+  window.addEventListener('focus',refreshVisible);
+  document.addEventListener('visibilitychange',refreshVisible);
+  return()=>{
+   active=false;
+   refreshRef.current=null;
+   window.clearInterval(interval);
+   window.removeEventListener('focus',refreshVisible);
+   document.removeEventListener('visibilitychange',refreshVisible);
+  };
+ },[load]);
+ return {data,loading,error,refresh:()=>refreshRef.current?.(true)};
+}
+
+function useConnectedLoans(customerId) {
+ const load=useCallback(async()=>{
   const requests=customerId
-   ? [api('/api/loans/customer/'+customerId),api('/api/loans/overdue/customer/'+customerId),Promise.resolve([])]
-   : [listAll('/api/loans'),api('/api/loans/overdue'),api('/api/loans/npa')];
-  Promise.all(requests).then(([loans,collections,npa])=>{
-   if(active)setData({loans,collections,npa});
-  }).catch(err=>{
-   if(active)setError(err.message);
-  }).finally(()=>{
-   if(active)setLoading(false);
+   ? [['loans','loan applications',api('/api/loans/customer/'+customerId)],['collections','overdue collections',api('/api/loans/overdue/customer/'+customerId)]]
+   : [['loans','loan applications',listAll('/api/loans')],['collections','overdue collections',api('/api/loans/overdue')],['npa','non-performing loans',api('/api/loans/npa')]];
+  const results=await Promise.allSettled(requests.map(([, ,request])=>request));
+  const next={};
+  const errors=[];
+  results.forEach((result,index)=>{
+   const [key,label]=requests[index];
+   if(result.status==='fulfilled')next[key]=result.value;
+   else errors.push('Could not load '+label+'. '+result.reason.message);
   });
-  return()=>{active=false};
- },[customerId,version]);
- return {...data,loading,error,refresh};
+  return {...next,error:errors.join(' ')};
+ },[customerId]);
+ const {data,loading,error,refresh}=useLoanPolling(load);
+ return {loans:data.loans||[],collections:data.collections||[],npa:data.npa||[],loading,error,refresh};
 }
 
 function LoanApplicationForm({onApply}) {
@@ -1349,21 +1391,18 @@ function LoanApplicationForm({onApply}) {
 
 function ConnectedLoanDetails({id,staff,onClose,onChange}) {
  const {db,user,svc,toast}=useApp();
- const [data,setData]=useState(null);
  const [assessment,setAssessment]=useState(null);
  const [note,setNote]=useState('');
  const [busy,setBusy]=useState('');
- const [error,setError]=useState('');
- const [version,setVersion]=useState(0);
- useEffect(()=>{
-  let active=true;
-  api('/api/loans/'+id).then(async loan=>{
-   const schedule=['DISBURSED','CLOSED'].includes(loan.status)?await api('/api/loans/'+id+'/emi-schedule'):null;
-   if(active)setData({loan,schedule});
-  }).catch(err=>{if(active)setError(err.message)});
-  return()=>{active=false};
- },[id,version]);
- const {loan,schedule}=data||{};
+ const [actionError,setActionError]=useState('');
+ const load=useCallback(async()=>{
+  const path='/api/loans/'+id;
+  const loan=await api(path);
+  if(!['DISBURSED','CLOSED'].includes(loan.status))return {loan,schedule:null};
+  try{return {loan,schedule:await api(path+'/emi-schedule')}}
+  catch(err){return {loan,error:'Could not load the repayment schedule. '+err.message}}
+ },[id]);
+ const {data:{loan,schedule},error,refresh}=useLoanPolling(load);
  const currency=db.accounts.find(account=>account.id===loan?.disbursementAccountId)?.currency||'INR';
  const reviewing=['APPLIED','UNDER_REVIEW'].includes(loan?.status);
  const unpaid=schedule?.installments.find(installment=>installment.status!=='PAID');
@@ -1371,28 +1410,31 @@ function ConnectedLoanDetails({id,staff,onClose,onChange}) {
 
  async function run(action) {
   setBusy(action);
-  setError('');
+  setActionError('');
   try{
    const path='/api/loans/'+id;
    if(action==='pay'){
     const result=await api(path+'/emi/'+unpaid.id+'/pay','POST');
     if(result.status==='PAID')toast('EMI payment posted.');
-    else setError(result.failureReason||'The installment is still overdue.');
+    else setActionError(result.failureReason||'The installment is still overdue.');
    }else{
     const body=action==='disburse'?{remarks:note.trim()}:action==='assess'?undefined:{reason:note.trim()};
-    const result=await api(path+'/'+action,'POST',body);
+    const result=action==='disburse'
+     ? await submitMoney(user,path+'/'+action,body,false)
+     : await api(path+'/'+action,'POST',body);
     if(action==='assess')setAssessment(result);
     else toast(action==='disburse'?'Loan disbursed.':action==='approve'?'Loan approved.':'Loan rejected.');
    }
    onChange();
-   setVersion(value=>value+1);
-   if(action==='pay'||action==='disburse')svc.refresh(user).catch(err=>toast(err.message,'err'));
-  }catch(err){setError(err.message)}
+   refresh();
+   if(action==='disburse')svc.refresh(user).catch(err=>toast(err.message,'err'));
+  }catch(err){setActionError(err.message)}
   finally{setBusy('')}
  }
 
  return <Modal title={loan?.applicationNumber||'Loan details'} wide onClose={onClose}>
   {error&&<p className="mb-3 text-sm text-red-600" role="alert">{error}</p>}
+  {actionError&&<p className="mb-3 text-sm text-red-600" role="alert">{actionError}</p>}
   {!loan&&!error&&<p role="status" className="text-sm text-slate-500">Loading loan details…</p>}
   {loan&&<>
    <dl className="grid gap-3 text-sm sm:grid-cols-3">
@@ -1447,9 +1489,17 @@ function LoanCollectionList({loans,collections,onSelect}) {
 }
 
 function ConnectedLoans() {
- const {user}=useApp();
+ const {user,svc,toast}=useApp();
  const {loans,collections,loading,error,refresh}=useConnectedLoans(user.customerId);
  const [selected,setSelected]=useState('');
+ const ledgerVersion=loans.filter(loan=>['DISBURSED','CLOSED'].includes(loan.status))
+  .map(loan=>`${loan.id}:${loan.status}:${loan.outstandingBalance}`).join('|');
+ const lastLedgerVersion=useRef('');
+ useEffect(()=>{
+  if(lastLedgerVersion.current===ledgerVersion)return;
+  lastLedgerVersion.current=ledgerVersion;
+  svc.refresh(user).catch(err=>toast(err.message,'err'));
+ },[ledgerVersion,svc,user,toast]);
  return <>
   <Title t="Loans & EMI"><Btn v="out" busy={loading} onClick={refresh}>Refresh loans</Btn></Title>
   {error&&<p role="alert" className="mb-3 text-sm text-red-600">{error}</p>}

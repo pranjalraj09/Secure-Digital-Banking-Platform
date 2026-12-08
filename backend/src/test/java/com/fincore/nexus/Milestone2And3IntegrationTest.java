@@ -183,6 +183,7 @@ class Milestone2And3IntegrationTest {
     @Test
     @DisplayName("End-to-End Loan Origination, Disbursement, Overdue Collection, and EMI Recovery")
     void testLoanEndToEndWorkflow() throws Exception {
+        String adminToken = "Bearer " + devJwtService.generateToken("admin@fincore.bank", "ADMIN", null);
         LoanApplicationRequest applyReq = new LoanApplicationRequest(
                 alice.getId(), aliceAccount.getId(), LoanType.PERSONAL,
                 BigDecimal.valueOf(12000.00), BigDecimal.valueOf(12.00), 12,
@@ -198,6 +199,11 @@ class Milestone2And3IntegrationTest {
 
         UUID loanId = UUID.fromString(objectMapper.readTree(applyResult.getResponse().getContentAsString()).get("id").asText());
 
+        mockMvc.perform(get("/api/loans").header("Authorization", adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].id").value(loanId.toString()))
+                .andExpect(jsonPath("$.content[0].status").value("APPLIED"));
+
         // Bob cannot view Alice's loan
         mockMvc.perform(get("/api/loans/" + loanId).header("Authorization", bobToken))
                 .andExpect(status().isForbidden());
@@ -211,29 +217,38 @@ class Milestone2And3IntegrationTest {
 
         // Credit Assessment
         mockMvc.perform(post("/api/loans/" + loanId + "/assess")
-                        .header("Authorization", tellerToken))
+                        .header("Authorization", adminToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.eligible").value(true))
                 .andExpect(jsonPath("$.assessmentResult").value("ELIGIBLE"));
 
         // Approve Loan
         mockMvc.perform(post("/api/loans/" + loanId + "/approve")
-                        .header("Authorization", tellerToken)
+                        .header("Authorization", adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(new LoanDecisionRequest("Underwriting passed"))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("APPROVED"));
 
+        mockMvc.perform(get("/api/loans/customer/" + alice.getId()).header("Authorization", aliceToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].id").value(loanId.toString()))
+                .andExpect(jsonPath("$[0].status").value("APPROVED"));
+
         // Disburse Loan with Idempotency-Key
         LoanDisbursementRequest disbReq = new LoanDisbursementRequest(bankFundingAccount.getId(), "Disbursement");
         mockMvc.perform(post("/api/loans/" + loanId + "/disburse")
-                        .header("Authorization", tellerToken)
+                        .header("Authorization", adminToken)
                         .header("Idempotency-Key", "INT-DISB-1")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(disbReq)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("COMPLETED"))
                 .andExpect(jsonPath("$.amount").value(12000.00));
+
+        mockMvc.perform(get("/api/loans/" + loanId).header("Authorization", aliceToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("DISBURSED"));
 
         // Verify EMI schedule persisted
         mockMvc.perform(get("/api/loans/" + loanId + "/emi-schedule")

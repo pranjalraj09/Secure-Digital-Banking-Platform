@@ -41,5 +41,5 @@ Spring Boot creates the sample customer and accounts on startup.
 
 ## Demo limitations
 
-- Use [standalone demo mode](http://127.0.0.1:5173/?mode=demo) to explore the frontend without the backend. Changes reset on refresh.
+- Use [standalone demo mode](http://127.0.0.1:5173/?mode=demo) to explore the frontend without the backend. Changes reset on refresh. Use the connected app for loan applications shared between customer and admin sessions.
 - Connected mode stores sample transactions and KYC submissions in PostgreSQL. Payment rails and notification delivery are simulated. KYC verification uses manual staff review.
